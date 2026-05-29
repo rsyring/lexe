@@ -153,7 +153,7 @@ class TestExeDev:
             ),
         ]
 
-    def test_wait_for_ssh_retries_until_success(self, monkeypatch):
+    def test_wait_for_ssh_retries_until_success(self, capsys):
         results = [
             CompletedProcess(('ssh',), 255, stdout='', stderr='not ready'),
             CompletedProcess(('ssh',), 0, stdout='', stderr=''),
@@ -164,16 +164,18 @@ class TestExeDev:
             calls.append((args, kwargs))
             return results.pop(0)
 
-        monkeypatch.setattr('lexe.provision.ssh', fake_ssh)
-        monkeypatch.setattr('lexe.provision.time.sleep', int)
-
-        ExeDev(wait_timeout_seconds=1, wait_interval_seconds=0).wait_for_ssh('demo-vm')
+        with (
+            patch('lexe.provision.ssh', side_effect=fake_ssh),
+            patch('lexe.provision.time.sleep', int),
+        ):
+            ExeDev(wait_timeout_seconds=1, wait_interval_seconds=0).wait_for_ssh('demo-vm')
 
         assert len(calls) == 2
         assert all(call[0] == ('demo-vm.exe.xyz', 'true') for call in calls)
         assert all(
             call[1] == {'capture': True, 'check': False, 'opts': CLIOpts()} for call in calls
         )
+        assert capsys.readouterr().out == 'SSH attempt output: not ready\n'
 
     def test_ensure_docker_retries_until_success(self, monkeypatch):
         results = [

@@ -62,6 +62,13 @@ class ExeDev:
             result = self.host_ssh(vm_name, 'true', capture=True, check=False)
             if result.returncode == 0:
                 return
+
+            attempt_output = '\n'.join(
+                text
+                for text in ((result.stderr or '').strip(), (result.stdout or '').strip())
+                if text
+            )
+            click.echo(f'SSH attempt output: {attempt_output}')
             time.sleep(self.wait_interval_seconds)
 
         raise click.ClickException(f'Timed out waiting for SSH reachability on {vm_name!r}.')

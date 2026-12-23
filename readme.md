@@ -33,6 +33,36 @@ database before reseeding it. That lets `lexe` stop the existing service first, 
 pre-start hooks without live app connections, and then start the service again.
 
 
+## Deploying registry images with Compose
+
+Set `project.deploy-mode: compose` in `lexe.yaml` next to `compose.yaml`. Run
+`lexe provision` once to prepare the VM, then run `lexe deploy` to apply the
+manifest. Compose defines the services and their lifecycle. See the
+[Compose example](examples/compose/lexe.yaml).
+
+Both deployment modes run Docker Compose on your workstation and connect to the VM's
+Docker Engine over SSH. In Compose mode, relative bind mounts resolve under
+`/srv/lexe/<project-name>` on the VM. Prepare any files a container must bind-mount
+on the VM with the permissions the container needs. Use VM paths or relative paths
+in place of workstation paths derived from `~`, `$HOME`, or `$PWD`. For private registry
+images, sign in to the registry with Docker on your workstation. Set
+`deploy.wait-timeout` to change the default 90-second startup wait. In Compose mode,
+`public.port` selects the primary exe.dev HTTP proxy port during provisioning.
+
+Use `deploy.env-config` to select a profile, a group, or an ordered list of both.
+Lexe resolves the selection locally and makes those values available to Compose
+in either deployment mode. Declare the variables under each service's
+`environment` to give them to the container. Later selections override earlier ones.
+Lexe disables automatic `.env` loading in Compose mode and when env-config is selected
+in build mode. In both cases it checks for missing interpolation variables before
+starting a deploy. A bare environment entry also needs a value. Use an explicit
+empty string if that is intentional. Compose and hook output is captured in these
+deployments because it can contain resolved values. Env-config's override rules,
+including local config and explicit 1Password overrides, still apply. Keep runtime
+controls such as `PATH`, `DOCKER_HOST`, and `SSH_AUTH_SOCK` out of deployment profiles.
+The [Flask example](examples/flask/lexe.yaml) uses the same setting in build mode.
+
+
 ## Dev
 
 
@@ -82,9 +112,9 @@ Run `abra run-hook my-change post-create` to repeat setup or
 
 ### SSH integration tests
 
-`pytest -m integration` creates and removes VMs for the Hello and Flask examples.
-Each checkout gets a suffix for its test VM names and locally built Docker images,
-so the suite can run in parallel from different worktrees. A test fails if its
+`pytest -m integration` creates and removes VMs for the Hello, Flask, and Compose
+examples. Each checkout gets a suffix for its test VM names and locally built Docker
+images, so the suite can run in parallel from different worktrees. A test fails if its
 VM name is already in use. If a run was interrupted, check for leftover test VMs
 before tearing down the worktree. A rerun reports any existing test VM by name.
 

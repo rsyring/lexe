@@ -1,0 +1,12 @@
+project:
+  name: compose-example
+  vm-host: lexe-compose-example
+  deploy-mode: compose
+
+public:
+  port: 8925
+
+deploy:
+  env-config:
+    - compose-defaults
+    - compose-deploy

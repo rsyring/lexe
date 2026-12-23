@@ -1,5 +1,7 @@
 from hashlib import blake2s
+import json
 from pathlib import Path
+from shutil import copytree
 from socket import gethostname
 from urllib.request import urlopen
 
@@ -16,6 +18,7 @@ from lexe.provision import Destroy, ExeDev, Provision
 REPO_DPATH = Path(__file__).resolve().parents[2]
 HELLO_APP_DPATH = REPO_DPATH / 'examples' / 'hello'
 FLASK_APP_DPATH = REPO_DPATH / 'examples' / 'flask'
+COMPOSE_APP_DPATH = REPO_DPATH / 'examples' / 'compose'
 
 
 def run_cli(config_fpath, command):
@@ -92,14 +95,17 @@ class TestIntegrationConfig:
         assert worktree_suffix(first_dpath) == first_suffix
         assert worktree_suffix(Path('/worktrees/second')) != first_suffix
 
-    @pytest.mark.parametrize('app_dpath', (HELLO_APP_DPATH, FLASK_APP_DPATH))
+    @pytest.mark.parametrize('app_dpath', (HELLO_APP_DPATH, FLASK_APP_DPATH, COMPOSE_APP_DPATH))
     def test_worktree_names(self, app_dpath, integration_config):
         original = LexeConfig.find_lexe(app_dpath)
         project = integration_config.project
         suffix = worktree_suffix(REPO_DPATH)
         assert project.path == original.project.path
         assert project.vm_host == f'{original.project.vm_host}-{suffix}'
-        assert project.name == f'{original.project.name}-{suffix}'
+        if project.deploy_mode == 'build':
+            assert project.name == f'{original.project.name}-{suffix}'
+        else:
+            assert project.name == original.project.name
         if original.public and original.public.healthcheck_url:
             expected_url = f'https://{project.vm_host}.exe.xyz/'
             assert integration_config.public.healthcheck_url == expected_url
@@ -130,9 +136,19 @@ class TestFlask:
         )
         assert 'Hello, World!' in response
         assert '<pre>' in response
-        assert 'pre-start' in response
+        assert 'pre-start (env-config received)' in response
         assert 'app.py startup' in response
-        assert 'post-start' in response
+        assert 'post-start (env-config received)' in response
+        exe_dev = ExeDev(opts=provisioned_app.opts)
+        exe_dev.host_ssh(
+            config.project.vm_host,
+            'docker',
+            'exec',
+            f'{config.project.name}-web-1',
+            'sh',
+            '-c',
+            'test "$APP_TEST_VALUE" = flask-example-value',
+        )
         assert (
             response.index('pre-start')
             < response.index('app.py startup')
@@ -143,3 +159,104 @@ class TestFlask:
         assert 'VM reachable: yes' in status
         assert 'Compose project running: yes' in status
         assert 'Healthcheck: healthy (200)' in status
+
+
+@pytest.mark.integration
+class TestCompose:
+    @pytest.fixture
+    def app_dpath(self, tmp_path):
+        return copytree(COMPOSE_APP_DPATH, tmp_path, dirs_exist_ok=True)
+
+    def test_deploy_and_redeploy(self, provisioned_app, integration_config_fpath):
+        config = provisioned_app.config
+        vm_name = config.project.vm_host
+        exe_dev = ExeDev(opts=provisioned_app.opts)
+        container = 'compose-example-web-1'
+
+        compose_fpath = config.project.path / 'compose.yaml'
+        compose_model = yaml.safe_load(compose_fpath.read_text())
+        web = compose_model['services']['web']
+        web['environment'].update(
+            APP_TEST_EMPTY='${APP_TEST_EMPTY?required}',
+            APP_TEST_LITERAL='${APP_TEST_LITERAL:?required}',
+        )
+        compose_model['services']['orphan'] = {'image': web['image']}
+        compose_fpath.write_text(yaml.safe_dump(compose_model))
+
+        env_fpath = config.project.path / 'env-config.yaml'
+        env_model = yaml.safe_load(env_fpath.read_text())
+        selected_profile = env_model['profile']['compose-example']
+        literal = 'line one with $HOME and "quotes"\nline two\n'
+        selected_profile.update(APP_TEST_EMPTY='', APP_TEST_LITERAL=literal)
+        env_fpath.write_text(yaml.safe_dump(env_model))
+
+        run_cli(integration_config_fpath, 'deploy')
+        inspected = exe_dev.host_ssh(vm_name, 'docker', 'inspect', container, capture=True)
+        info = json.loads(inspected.stdout)[0]
+        first_id = info['Id']
+        assert 'APP_TEST_VALUE=compose-example-value' in info['Config']['Env']
+        assert 'APP_TEST_EMPTY=' in info['Config']['Env']
+        assert f'APP_TEST_LITERAL={literal}' in info['Config']['Env']
+        assert info['State']['Health']['Status'] == 'healthy'
+        assert any(mount['Source'] == '/srv/lexe/compose-example/files' for mount in info['Mounts'])
+        exe_dev.host_ssh(
+            vm_name,
+            'docker',
+            'exec',
+            container,
+            'sh',
+            '-ec',
+            'echo preserved > /data/marker; echo preserved > /files/marker',
+        )
+
+        run_cli(integration_config_fpath, 'deploy')
+        assert (
+            exe_dev.host_ssh(
+                vm_name,
+                'docker',
+                'inspect',
+                '--format',
+                '{{.Id}}',
+                container,
+                capture=True,
+            ).stdout.strip()
+            == first_id
+        )
+
+        del compose_model['services']['orphan']
+        compose_fpath.write_text(yaml.safe_dump(compose_model))
+        selected_profile['APP_TEST_VALUE'] = 'updated-value'
+        env_fpath.write_text(yaml.safe_dump(env_model))
+        run_cli(integration_config_fpath, 'deploy')
+        exe_dev.host_ssh(
+            vm_name,
+            'docker',
+            'exec',
+            container,
+            'sh',
+            '-ec',
+            'test "$(cat /data/marker)" = preserved; '
+            'test "$(cat /files/marker)" = preserved; test "$APP_TEST_VALUE" = updated-value',
+        )
+        orphans = exe_dev.host_ssh(
+            vm_name,
+            'docker',
+            'ps',
+            '-aq',
+            '--filter',
+            'label=com.docker.compose.project=compose-example',
+            '--filter',
+            'label=com.docker.compose.service=orphan',
+            capture=True,
+        )
+        assert not orphans.stdout.strip()
+        http = exe_dev.host_ssh(vm_name, 'curl', '-fsS', 'http://127.0.0.1:8925/', capture=True)
+        assert 'Welcome to nginx!' in http.stdout
+        with urlopen(f'https://{vm_name}.exe.xyz/', timeout=10) as response:
+            assert b'Welcome to nginx!' in response.read()
+
+        env_fpath.unlink()
+        compose_fpath.unlink()
+        status = run_cli(integration_config_fpath, 'status')
+        assert 'VM reachable: yes' in status
+        assert 'Compose project running: yes' in status

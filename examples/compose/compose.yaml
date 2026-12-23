@@ -1,0 +1,18 @@
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:8925:80"
+    environment:
+      APP_TEST_VALUE: "${APP_TEST_VALUE:?APP_TEST_VALUE is required}"
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1/"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+    volumes:
+      - data:/data
+      - ./files:/files
+
+volumes:
+  data:

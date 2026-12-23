@@ -1,0 +1,9 @@
+profile:
+  compose-defaults:
+    APP_TEST_VALUE: default-value
+    APP_TEST_FLAG: true
+  compose-example:
+    APP_TEST_VALUE: compose-example-value
+group:
+  compose-deploy:
+    - compose-example

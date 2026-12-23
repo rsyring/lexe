@@ -4,6 +4,7 @@ import click
 
 from lexe.config import CLIOpts, ConfigOpts, LexeConfig
 from lexe.deploy import Deploy
+from lexe.exc import ConfigError
 from lexe.provision import Destroy, Provision
 from lexe.remote import Exec
 from lexe.status import Status
@@ -37,8 +38,12 @@ def main(
     ssh_key: Path | None,
     no_ssh_host_key_check: bool,
 ) -> None:
+    try:
+        config = LexeConfig.find_lexe(config_fpath)
+    except ConfigError as exc:
+        raise click.ClickException('\n'.join(exc.errors())) from None
     ctx.obj = ConfigOpts(
-        config=LexeConfig.find_lexe(config_fpath),
+        config=config,
         opts=CLIOpts(
             ssh_ident_fpath=ssh_key,
             no_ssh_host_key_check=no_ssh_host_key_check,

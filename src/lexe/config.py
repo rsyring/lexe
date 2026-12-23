@@ -2,9 +2,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 import yaml
 
 from .exc import ConfigError
@@ -69,10 +78,20 @@ class ProjectConfig(LexeBaseModel):
     path: Path
     name: str
     vm_host: str = Field(alias='vm-host')
+    deploy_mode: Literal['build', 'compose'] = Field(default='build', alias='deploy-mode')
+
+    @model_validator(mode='after')
+    def validate_compose_identity(self) -> Self:
+        if self.deploy_mode == 'compose':
+            if not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', self.name):
+                raise ValueError('Compose project name must be lowercase letters, digits, - or _')
+            if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', self.vm_host):
+                raise ValueError('vm-host must be a valid exe.dev VM name')
+        return self
 
 
 class PublicConfig(LexeBaseModel):
-    port: int | None = None
+    port: int | None = Field(default=None, ge=1, le=65535)
     healthcheck_url: str | None = Field(default=None, alias='healthcheck-url')
 
 
@@ -109,11 +128,62 @@ class DeployHooksConfig(LexeBaseModel):
         return _normalize_hook_commands(value)
 
 
+class DeploymentConfig(LexeBaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    env_config: tuple[str, ...] = Field(default=(), alias='env-config')
+    wait_timeout: int = Field(default=90, alias='wait-timeout', gt=0)
+
+    @field_validator('env_config', mode='before')
+    @classmethod
+    def normalize_env_config(cls, value: object) -> object:
+        if isinstance(value, str):
+            value = (value,)
+        if not isinstance(value, (list, tuple)) or any(
+            not isinstance(name, str) or not name.strip() for name in value
+        ):
+            raise ValueError('env-config must be a profile or group name, or a list of names')
+        return value
+
+
 class LexeConfig(LexeBaseModel):
     project: ProjectConfig
     public: PublicConfig | None = None
-    services: dict[str, ServiceConfig] = Field(min_length=1)
+    services: dict[str, ServiceConfig]
     hooks: DeployHooksConfig = Field(default_factory=DeployHooksConfig)
+    deploy: DeploymentConfig = Field(default_factory=DeploymentConfig)
+
+    @model_validator(mode='before')
+    @classmethod
+    def configure_deploy_mode(cls, value: object) -> object:
+        if not isinstance(value, dict) or not isinstance(value.get('project'), dict):
+            return value
+        if value['project'].get('deploy-mode') == 'compose':
+            if 'services' in value or 'hooks' in value:
+                raise ValueError('Compose mode takes its services and hooks from compose.yaml')
+            unexpected = set(value) - cls.model_fields.keys()
+            for section, model in (('project', ProjectConfig), ('public', PublicConfig)):
+                fields = value.get(section)
+                if isinstance(fields, dict):
+                    keys = {field.alias or name for name, field in model.model_fields.items()}
+                    unexpected.update(f'{section}.{key}' for key in fields.keys() - keys)
+            if unexpected:
+                names = ', '.join(sorted(map(str, unexpected)))
+                raise ValueError(f'Unknown Compose configuration keys: {names}')
+            return value | {'services': {}}
+        return value
+
+    @field_validator('services')
+    @classmethod
+    def require_build_services(
+        cls,
+        services: dict[str, ServiceConfig],
+        info: ValidationInfo,
+    ) -> dict[str, ServiceConfig]:
+        project = info.data.get('project')
+        if project and project.deploy_mode == 'build' and not services:
+            raise ValueError('at least one service is required')
+        return services
 
     @classmethod
     def from_yaml(cls, yaml_fpath: Path) -> Self:

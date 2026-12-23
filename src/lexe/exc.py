@@ -14,14 +14,14 @@ class ConfigError(LexeError):
         self._errors = errors
 
     def error_msg(self, err: ErrorDetails):
-        loc = '.'.join(err['loc'])
+        loc = '.'.join(map(str, err['loc']))
         msg = err['msg']
         msg_type = err['type']
         if msg_type == 'missing':
             msg = msg_type
-        if loc == 'services' and msg_type == 'too_short':
-            msg = 'at least one service is required'
-        return f'{loc}: {msg}'
+        if msg_type == 'value_error':
+            msg = msg.removeprefix('Value error, ')
+        return f'{loc}: {msg}' if loc else msg
 
     def errors(self):
         return [self.error_msg(err) for err in self._errors]

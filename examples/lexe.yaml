@@ -1,4 +1,4 @@
-# Example lexe config showing every supported config field.
+# Example lexe config for deployments that build and transfer an image.
 #
 # Copy this file into an app repo as `lexe.yaml`, then trim it down to only the
 # sections you actually need.

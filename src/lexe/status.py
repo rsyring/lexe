@@ -6,7 +6,7 @@ from urllib.request import urlopen
 import click
 
 from lexe.config import ConfigOpts, LexeConfig
-from lexe.procs import docker_client_env, docker_host_url, sub_run
+from lexe.procs import CalledProcessError, docker_client_env, docker_host_url, sub_run
 from lexe.provision import ExeDev
 
 
@@ -37,15 +37,15 @@ class Status:
         return self.config.project.vm_host
 
     @property
+    def remote_host(self) -> str:
+        return self.exe_dev.vm_ssh_dest(self.vm_host_name)
+
+    @property
     def healthcheck_url(self) -> str | None:
         if not self.config.public:
             return None
 
         return self.config.public.healthcheck_url
-
-    @property
-    def remote_host(self) -> str:
-        return f'{self.vm_host_name}.exe.xyz'
 
     def run(self) -> None:
         click.echo(f'App: {self.app_name}')
@@ -54,8 +54,11 @@ class Status:
         vm_reachable = self.is_vm_reachable()
         click.echo(f'VM reachable: {self.yes_no(vm_reachable)}')
 
-        compose_status = self.compose_status(vm_reachable)
-        click.echo(f'Compose project running: {self.yes_no(compose_status is not None)}')
+        if vm_reachable:
+            running, compose_status = self.container_status()
+        else:
+            running, compose_status = 'unknown (VM unreachable)', None
+        click.echo(f'Compose project running: {running}')
         if compose_status:
             click.echo('Compose status details:')
             click.echo(compose_status)
@@ -78,40 +81,41 @@ class Status:
             capture=True,
             check=False,
         )
+        if result.returncode and result.stderr:
+            click.echo(result.stderr.rstrip(), err=True)
         return result.returncode == 0
 
-    def compose_status(self, vm_reachable: bool) -> str | None:
-        if not vm_reachable:
-            return None
-
-        with (
-            docker_host_url(self.remote_host, self.config_opts.opts) as docker_host,
-            docker_client_env(self.remote_host, self.config_opts.opts) as docker_env,
-        ):
-            result = sub_run(
-                'docker',
-                'compose',
-                '-f',
-                'compose.yaml',
-                '-f',
-                'compose.server.yaml',
-                'ps',
-                capture=True,
-                check=False,
-                cwd=self.app_dpath,
-                env=self.compose_env(docker_host) | docker_env,
-            )
-        output = result.stdout.strip()
-        if result.returncode != 0 or not output or output.count('\n') < 1:
-            return None
-        return output
-
-    def compose_env(self, docker_host: str) -> dict[str, str]:
-        env = {
-            'COMPOSE_PROJECT_NAME': self.app_name,
-            'DOCKER_HOST': docker_host,
-        }
-        return env
+    def container_status(self) -> tuple[str, str | None]:
+        failure = 'unknown (Docker status query failed)', None
+        opts = self.config_opts.opts
+        remote_host = self.remote_host
+        try:
+            with (
+                docker_host_url(remote_host, opts) as docker_host,
+                docker_client_env(remote_host, opts) as docker_env,
+            ):
+                result = sub_run(
+                    'docker',
+                    'container',
+                    'ls',
+                    '--all',
+                    '--filter',
+                    f'label=com.docker.compose.project={self.app_name}',
+                    '--format',
+                    '{{.State}}\t{{.Label "com.docker.compose.service"}}\t{{.Status}}',
+                    capture=True,
+                    check=False,
+                    env=docker_env | {'DOCKER_HOST': docker_host, 'DOCKER_CONTEXT': ''},
+                )
+        except CalledProcessError, OSError:
+            return failure
+        if result.returncode != 0:
+            if result.stderr:
+                click.echo(result.stderr.rstrip(), err=True)
+            return failure
+        rows = result.stdout.splitlines()
+        running = any(row.partition('\t')[0] == 'running' for row in rows)
+        return self.yes_no(running), '\n'.join(rows) or None
 
     def latest_log_entry(self) -> str | None:
         logs_fpath = self.app_dpath / 'lexe-logs.md'

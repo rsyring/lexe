@@ -6,6 +6,9 @@ public:
   port: 8000
   healthcheck-url: https://lexe-flask.exe.xyz/
 
+deploy:
+  env-config: flask-example
+
 services:
   redis:
     deploy: contingent

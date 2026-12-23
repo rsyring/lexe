@@ -1,11 +1,29 @@
 from dataclasses import dataclass
 from datetime import date
+import json
 from pathlib import Path
+import re
+from subprocess import DEVNULL, CalledProcessError, CompletedProcess
 
 import click
+import yaml
 
 from lexe.config import CLIOpts, ConfigOpts, HookCommand, LexeConfig
+from lexe.environment import resolve_environment
 from lexe.procs import docker_client_env, docker_host_url, sub_run
+
+
+UNSET_COMPOSE_VAR = re.compile(
+    r'^(?:time=.*? level=warning msg="|WARN\[\d+\]\s+)?'
+    r'The \\?"([a-zA-Z_][a-zA-Z_0-9]*)\\?" variable is not set\. '
+    r'Defaulting to a blank string\."?\s*$',
+    re.MULTILINE,
+)
+REQUIRED_COMPOSE_VAR = re.compile(
+    r'^error while interpolating [^:\n]+: required variable ([a-zA-Z_][a-zA-Z_0-9]*) '
+    r'is missing a value(?::|$)',
+    re.MULTILINE,
+)
 
 
 @dataclass
@@ -13,7 +31,7 @@ class Deploy:
     config_opts: ConfigOpts
     allow_dirty: bool = False
     restart_all: bool = False
-    wait_timeout_seconds: int = 90
+    wait_timeout_seconds: int | None = None
 
     @property
     def config(self) -> LexeConfig:
@@ -35,8 +53,52 @@ class Deploy:
     def vm_host_name(self) -> str:
         return self.config.project.vm_host
 
+    @property
+    def compose_only(self) -> bool:
+        return self.config.project.deploy_mode == 'compose'
+
+    @property
+    def wait_timeout(self) -> int:
+        return self.wait_timeout_seconds or self.config.deploy.wait_timeout
+
     def run(self) -> None:
         self.ensure_required_files()
+        manifest = self.compose_manifest() if self.compose_only else None
+
+        click.echo(f'Loaded lexe config for {self.app_name} ({self.vm_host_name}).')
+        with (
+            docker_host_url(self.remote_host, self.opts) as docker_host,
+            docker_client_env(self.remote_host, self.opts) as docker_env,
+        ):
+            if manifest is None:
+                self.run_build_deploy(docker_host, docker_env)
+            else:
+                self.run_compose_deploy(manifest, self.compose_environment(docker_host, docker_env))
+
+        click.echo('Deploy complete.')
+
+    def compose_environment(self, docker_host: str, docker_env: dict[str, str]) -> dict[str, str]:
+        deployment_env = resolve_environment(self.config)
+        if self.compose_only or self.config.deploy.env_config:
+            deployment_env.update(
+                COMPOSE_DISABLE_ENV_FILE='1',
+                COMPOSE_ENV_FILES='',
+                COMPOSE_PROGRESS='plain',
+                COMPOSE_ANSI='never',
+            )
+        if self.compose_only:
+            deployment_env['COMPOSE_PROFILES'] = ''
+        return (
+            deployment_env
+            | docker_env
+            | {
+                'COMPOSE_PROJECT_NAME': self.app_name,
+                'DOCKER_HOST': docker_host,
+                'DOCKER_CONTEXT': '',
+            }
+        )
+
+    def run_build_deploy(self, docker_host: str, docker_env: dict[str, str]) -> None:
         dirty = self.is_dirty_worktree()
         self.ensure_dirty_allowed(dirty)
         contingent_service_names = self.contingent_service_names()
@@ -44,78 +106,186 @@ class Deploy:
         deploy_service_names = self.deploy_service_names()
         pre_start_hooks = self.service_hooks('start_pre', deploy_service_names)
         image_ref = self.image_ref(dirty)
+        compose_env = self.compose_environment(docker_host, docker_env) | {'LEXE_IMAGE': image_ref}
+        if self.config.deploy.env_config:
+            self.validate_compose_model(
+                compose_env,
+                service_names=contingent_service_names + deploy_service_names,
+            )
+        click.echo(f'Deploying {image_ref} to {self.remote_host}.')
 
-        with (
-            docker_host_url(self.remote_host, self.opts) as docker_host,
-            docker_client_env(self.remote_host, self.opts) as docker_env,
+        click.echo('Building image locally...')
+        sub_run('docker', 'build', '-t', image_ref, '.', cwd=self.app_dpath)
+
+        click.echo('Transferring image to remote VM...')
+        sub_run('docker', 'pussh', image_ref, self.remote_host, cwd=self.app_dpath, env=docker_env)
+
+        if contingent_service_names:
+            click.echo('Starting contingent services on remote VM...')
+            recreate_arg = '--force-recreate' if self.restart_all else '--no-recreate'
+            self.start_services(compose_env, recreate_arg, service_names=contingent_service_names)
+
+        if exclusive_service_names and pre_start_hooks:
+            click.echo('Stopping exclusive services on remote VM before pre-start hooks...')
+            self.run_compose('stop', *exclusive_service_names, env=compose_env)
+
+        self.run_hooks('pre-start', pre_start_hooks, compose_env, abort_on_failure=True)
+
+        click.echo('Starting services on remote VM...')
+        self.start_services(compose_env, '--force-recreate', service_names=deploy_service_names)
+
+        self.run_hooks(
+            'post-start',
+            self.service_hooks('start_post', deploy_service_names),
+            compose_env,
+            abort_on_failure=False,
+        )
+
+        click.echo('Remote compose status:')
+        status_args = ('ps',)
+        if self.config.deploy.env_config:
+            status_args += ('--format', 'table {{.Service}}\t{{.Status}}')
+        result = self.run_compose(*status_args, capture=True, env=compose_env)
+        if result.stdout:
+            click.echo(result.stdout.rstrip())
+
+    def run_compose_deploy(self, manifest: str, compose_env: dict[str, str]) -> None:
+        click.echo(f'Deploying Compose project {self.app_name} to {self.remote_host}.')
+        services = self.validate_compose_model(compose_env, manifest=manifest)
+        if not services or any(
+            not service.get('image') or 'build' in service for service in services.values()
         ):
-            compose_env = self.compose_env(image_ref, docker_host) | docker_env
+            raise click.ClickException('Compose deployment requires an image for each service.')
+        if any(
+            mount['type'] == 'bind'
+            and (not (source := mount.get('source')) or source.startswith('~'))
+            for service in services.values()
+            for mount in service.get('volumes', ())
+        ):
+            raise click.ClickException('Bind mounts need a VM path or a relative path without ~.')
 
-            click.echo(f'Loaded lexe config for {self.app_name} ({self.vm_host_name}).')
-            click.echo(f'Deploying {image_ref} to {self.remote_host}.')
+        click.echo('Starting services on remote VM...')
+        self.start_services(compose_env, '--no-build', manifest=manifest)
 
-            click.echo('Building image locally...')
-            sub_run('docker', 'build', '-t', image_ref, '.', cwd=self.app_dpath)
-
-            click.echo('Transferring image to remote VM...')
-            sub_run(
-                'docker',
-                'pussh',
-                image_ref,
-                self.remote_host,
-                cwd=self.app_dpath,
-                env=docker_env,
+    def validate_compose_model(
+        self,
+        env: dict[str, str],
+        *,
+        manifest: str | None = None,
+        service_names: tuple[str, ...] = (),
+    ) -> dict:
+        path_options = ('--no-path-resolution',) if manifest is not None else ()
+        result = self.run_compose(
+            'config',
+            *path_options,
+            '--format',
+            'json',
+            *service_names,
+            env=env,
+            manifest=manifest,
+        )
+        try:
+            services = json.loads(result.stdout).get('services', {})
+        except json.JSONDecodeError:
+            raise click.ClickException('Could not read the validated Compose model.') from None
+        if any(
+            value is None
+            for service in services.values()
+            for value in service.get('environment', {}).values()
+        ):
+            raise click.ClickException(
+                'Compose has unset pass-through environment variables. '
+                'Set them in env-config or provide defaults in the manifest.',
             )
+        return services
 
-            if contingent_service_names:
-                click.echo('Starting contingent services on remote VM...')
-                self.start_service_group(
-                    contingent_service_names,
-                    compose_env,
-                    recreate=self.restart_all,
-                )
+    def compose_manifest(self) -> str:
+        if self.allow_dirty or self.restart_all:
+            raise click.ClickException('--allow-dirty and --restart-all apply to build mode only.')
+        manifest_fpath = self.app_dpath / 'compose.yaml'
+        try:
+            manifest = manifest_fpath.read_text(encoding='utf-8')
+        except OSError, UnicodeError:
+            raise click.ClickException(f'Could not read {manifest_fpath}.') from None
+        self.validate_compose_source(manifest)
+        return manifest
 
-            if exclusive_service_names and pre_start_hooks:
-                click.echo('Stopping exclusive services on remote VM before pre-start hooks...')
-                self.stop_service_group(exclusive_service_names, compose_env)
+    def validate_compose_source(self, manifest: str) -> None:
+        try:
+            model = yaml.safe_load(manifest)
+        except yaml.YAMLError:
+            raise click.ClickException('Invalid compose.yaml.') from None
+        if not isinstance(model, dict) or not isinstance(model.get('services'), dict):
+            raise click.ClickException('compose.yaml must define a services mapping.')
+        if 'include' in model:
+            raise click.ClickException('Compose deployment does not support include.')
+        file_error = 'Compose deployment requires a single self-contained file.'
+        for service in model['services'].values():
+            if not isinstance(service, dict):
+                raise click.ClickException('compose.yaml contains an invalid service.')
+            if 'build' in service:
+                raise click.ClickException('Compose deployment requires registry images.')
+            if {'env_file', 'label_file'} & service.keys() or any(
+                isinstance(service.get(key), dict) and 'file' in service[key]
+                for key in ('extends', 'credential_spec')
+            ):
+                raise click.ClickException(file_error)
+        for key in ('configs', 'secrets'):
+            entries = model.get(key)
+            if isinstance(entries, dict) and any(
+                isinstance(value, dict) and 'file' in value for value in entries.values()
+            ):
+                raise click.ClickException(file_error)
 
-            self.run_hooks(
-                'pre-start',
-                pre_start_hooks,
-                compose_env,
-                abort_on_failure=True,
-            )
-
-            click.echo('Starting services on remote VM...')
-            self.start_service_group(deploy_service_names, compose_env, recreate=True)
-
-            self.run_hooks(
-                'post-start',
-                self.service_hooks('start_post', deploy_service_names),
-                compose_env,
-                abort_on_failure=False,
-            )
-
-            click.echo('Remote compose status:')
+    def run_compose(
+        self,
+        *args: str,
+        env: dict[str, str],
+        manifest: str | None = None,
+        capture: bool = False,
+        check: bool = True,
+    ) -> CompletedProcess[str]:
+        command = ('docker', *self.compose_args(), *args)
+        private_output = self.compose_only or bool(self.config.deploy.env_config)
+        stdin = {'input': manifest, 'encoding': 'utf-8'} if manifest is not None else {}
+        if private_output and manifest is None:
+            stdin['stdin'] = DEVNULL
+        try:
             result = sub_run(
-                'docker',
-                *self.compose_args(),
-                'ps',
-                capture=True,
+                *command,
                 cwd=self.app_dpath,
-                env=compose_env,
+                env=env,
+                capture=capture or private_output,
+                check=check and not private_output,
+                **stdin,
             )
-            if result.stdout:
-                click.echo(result.stdout.rstrip())
-
-        click.echo('Deploy complete.')
+        except CalledProcessError:
+            if not private_output:
+                raise
+            raise click.ClickException(f'Could not run Compose {args[0]}.') from None
+        if args[0] == 'config' and private_output:
+            stderr = result.stderr or ''
+            variables = sorted(
+                set(UNSET_COMPOSE_VAR.findall(stderr)) | set(REQUIRED_COMPOSE_VAR.findall(stderr)),
+            )
+            if variables:
+                raise click.ClickException(f'Missing Compose variables: {", ".join(variables)}.')
+        if result.returncode and check:
+            message = f'Compose {args[0]} failed (exit {result.returncode}).'
+            if args[0] != 'config':
+                message += ' Run lexe status to see service state.'
+            raise click.ClickException(message)
+        return result
 
     @property
     def remote_host(self) -> str:
         return f'{self.vm_host_name}.exe.xyz'
 
     def ensure_required_files(self) -> None:
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
+        required = ('compose.yaml',)
+        if not self.compose_only:
+            required += ('Dockerfile', 'compose.server.yaml')
+        for name in required:
             if not (self.app_dpath / name).exists():
                 raise click.ClickException(f'Missing required deploy file: {name}')
 
@@ -144,15 +314,9 @@ class Deploy:
         return f'{self.app_name}:{release_tag}'
 
     def compose_args(self) -> tuple[str, ...]:
+        if self.compose_only:
+            return ('compose', '--project-directory', f'/srv/lexe/{self.app_name}', '-f', '-')
         return ('compose', '-f', 'compose.yaml', '-f', 'compose.server.yaml')
-
-    def compose_env(self, image_ref: str, docker_host: str) -> dict[str, str]:
-        env = {
-            'COMPOSE_PROJECT_NAME': self.app_name,
-            'DOCKER_HOST': docker_host,
-            'LEXE_IMAGE': image_ref,
-        }
-        return env
 
     def deploy_service_names(self) -> tuple[str, ...]:
         service_names = tuple(
@@ -182,41 +346,24 @@ class Deploy:
             if service.deploy == 'exclusive'
         )
 
-    def start_service_group(
+    def start_services(
         self,
-        service_names: tuple[str, ...],
         compose_env: dict[str, str],
-        *,
-        recreate: bool,
+        *options: str,
+        service_names: tuple[str, ...] = (),
+        manifest: str | None = None,
     ) -> None:
-        recreate_arg = '--force-recreate' if recreate else '--no-recreate'
-        sub_run(
-            'docker',
-            *self.compose_args(),
+        self.run_compose(
             'up',
             '-d',
             '--wait',
             '--wait-timeout',
-            str(self.wait_timeout_seconds),
-            recreate_arg,
+            str(self.wait_timeout),
+            *options,
             '--remove-orphans',
             *service_names,
-            cwd=self.app_dpath,
             env=compose_env,
-        )
-
-    def stop_service_group(
-        self,
-        service_names: tuple[str, ...],
-        compose_env: dict[str, str],
-    ) -> None:
-        sub_run(
-            'docker',
-            *self.compose_args(),
-            'stop',
-            *service_names,
-            cwd=self.app_dpath,
-            env=compose_env,
+            manifest=manifest,
         )
 
     def service_hooks(
@@ -243,15 +390,12 @@ class Deploy:
                 f'Running {phase} hook {index} on service '
                 f'{service_name}: {self.display_command(hook_command)}',
             )
-            result = sub_run(
-                'docker',
-                *self.compose_args(),
+            result = self.run_compose(
                 'run',
                 '--rm',
                 '--env',
                 f'LEXE_HOOK_NAME={phase}',
                 *self.compose_run_args(service_name, hook_command),
-                cwd=self.app_dpath,
                 env=compose_env,
                 capture=True,
                 check=abort_on_failure,
@@ -261,8 +405,9 @@ class Deploy:
                     f'{phase.capitalize()} hook {index} failed on service '
                     f'{service_name} with exit code {result.returncode}.',
                 )
-                self.echo_hook_output(result.stdout, label='stdout')
-                self.echo_hook_output(result.stderr, label='stderr')
+                if not self.config.deploy.env_config:
+                    self.echo_hook_output(result.stdout, label='stdout')
+                    self.echo_hook_output(result.stderr, label='stderr')
 
     def compose_run_args(self, service_name: str, hook_command: HookCommand) -> tuple[str, ...]:
         if isinstance(hook_command, str):

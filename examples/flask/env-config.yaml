@@ -1,0 +1,3 @@
+profile:
+  flask-example:
+    APP_TEST_VALUE: flask-example-value

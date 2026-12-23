@@ -1,2 +1,4 @@
 # Supply-chain hardening for uv project commands.
 exclude-newer = "3 days"
+# Remove once env-config-cli 1.0.0 is covered by the global cutoff.
+exclude-newer-package = { env-config-cli = "2026-12-23T17:34:00Z" }

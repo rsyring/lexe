@@ -49,12 +49,39 @@ class FakeExeDev:
     def make_public(self, vm_name: str) -> None:
         self.calls.append(('make_public', vm_name))
 
+    def set_proxy_port(self, vm_name: str, port: int) -> None:
+        self.calls.append((f'proxy:{port}', vm_name))
+
     def destroy_vm(self, vm_name: str) -> bool:
         self.calls.append(('destroy_vm', vm_name))
         return self.destroy_vm_result
 
 
 class TestProvision:
+    def test_compose_sets_proxy_port_after_docker_is_ready(self):
+        exe_dev = FakeExeDev(ensure_vm_result=True)
+        config = LexeConfig.model_validate(
+            {
+                'project': {
+                    'path': Path('/repo/app'),
+                    'name': 'demo',
+                    'vm-host': 'demo-vm',
+                    'deploy-mode': 'compose',
+                },
+                'public': {'port': 9000},
+            },
+        )
+
+        Provision(ConfigOpts(config, CLIOpts()), exe_dev=exe_dev).run()
+
+        assert exe_dev.calls == [
+            ('ensure_vm', 'demo-vm'),
+            ('wait_for_ssh', 'demo-vm'),
+            ('ensure_docker', 'demo-vm'),
+            ('proxy:9000', 'demo-vm'),
+            ('make_public', 'demo-vm'),
+        ]
+
     def test_run(self, capsys):
         exe_dev = FakeExeDev(ensure_vm_result=True, ensure_containerd_image_store_result=True)
 

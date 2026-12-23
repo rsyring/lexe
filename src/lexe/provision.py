@@ -183,6 +183,9 @@ class ExeDev:
     def make_public(self, vm_name: str) -> None:
         ssh('exe.dev', 'share', 'set-public', vm_name, capture=True, opts=self.opts)
 
+    def set_proxy_port(self, vm_name: str, port: int) -> None:
+        ssh('exe.dev', 'share', 'port', vm_name, str(port), capture=True, opts=self.opts)
+
     def destroy_vm(self, vm_name: str) -> bool:
         if vm_name not in self.list_vms():
             return False
@@ -224,6 +227,20 @@ class Provision:
         click.echo('Waiting for SSH reachability...')
         self.exe_dev.wait_for_ssh(self.vm_host_name)
 
+        if self.config.project.deploy_mode == 'compose':
+            self.exe_dev.ensure_docker(self.vm_host_name)
+        else:
+            self.prepare_build_vm()
+
+        if self.config.public:
+            if self.config.project.deploy_mode == 'compose' and self.config.public.port:
+                self.exe_dev.set_proxy_port(self.vm_host_name, self.config.public.port)
+            click.echo('Enabling public HTTP proxy.')
+            self.exe_dev.make_public(self.vm_host_name)
+
+        click.echo('Provision complete.')
+
+    def prepare_build_vm(self) -> None:
         click.echo('Ensuring Docker uses the containerd image store...')
         changed = self.exe_dev.ensure_containerd_image_store(self.vm_host_name)
         if changed:
@@ -236,12 +253,6 @@ class Provision:
 
         click.echo('Verifying Docker containerd image store...')
         self.exe_dev.verify_containerd_image_store(self.vm_host_name)
-
-        if self.config.public:
-            click.echo('Enabling public HTTP proxy.')
-            self.exe_dev.make_public(self.vm_host_name)
-
-        click.echo('Provision complete.')
 
 
 @dataclass

@@ -1,5 +1,7 @@
 services:
   web:
+    environment:
+      APP_TEST_VALUE: "${APP_TEST_VALUE:-}"
     ports:
       - "8000:8000"
     healthcheck:

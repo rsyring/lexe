@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from datetime import date
+from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
@@ -15,10 +16,10 @@ class FakeDate:
         return date(2026, 4, 19)
 
 
-def make_config_opts(tmp_path, *, services=None) -> ConfigOpts:
+def make_config_opts(app_dpath, *, services=None) -> ConfigOpts:
     config = LexeConfig.model_validate(
         {
-            'project': {'path': tmp_path, 'name': 'hello', 'vm-host': 'hello-vm'},
+            'project': {'path': app_dpath, 'name': 'hello', 'vm-host': 'hello-vm'},
             'services': services or {'web': {}},
         },
     )
@@ -26,10 +27,11 @@ def make_config_opts(tmp_path, *, services=None) -> ConfigOpts:
 
 
 class TestDeploy:
-    def test_run(self, tmp_path, capsys):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
+    @pytest.fixture
+    def app_dpath(self):
+        return Path(__file__).resolve().parents[2] / 'examples' / 'hello'
 
+    def test_run(self, app_dpath, capsys):
         calls = []
 
         def fake_sub_run(*args, **kwargs):
@@ -56,29 +58,30 @@ class TestDeploy:
             ),
             patch('lexe.deploy.docker_client_env', return_value=nullcontext({})),
         ):
-            Deploy(config_opts=make_config_opts(tmp_path)).run()
+            Deploy(config_opts=make_config_opts(app_dpath)).run()
 
         image_ref = 'hello:v2026-04-19-abcdef1'
         compose_env = {
             'COMPOSE_PROJECT_NAME': 'hello',
             'DOCKER_HOST': 'ssh://hello-vm.exe.xyz',
+            'DOCKER_CONTEXT': '',
             'LEXE_IMAGE': image_ref,
         }
 
         assert calls == [
-            ((('git', 'status', '--short')), {'capture': True, 'cwd': tmp_path}),
-            ((('git', 'rev-parse', 'HEAD')), {'capture': True, 'cwd': tmp_path}),
-            ((('docker', 'build', '-t', image_ref, '.')), {'cwd': tmp_path}),
-            ((('docker', 'pussh', image_ref, 'hello-vm.exe.xyz')), {'cwd': tmp_path, 'env': {}}),
+            ((('git', 'status', '--short')), {'capture': True, 'cwd': app_dpath}),
+            ((('git', 'rev-parse', 'HEAD')), {'capture': True, 'cwd': app_dpath}),
+            ((('docker', 'build', '-t', image_ref, '.')), {'cwd': app_dpath}),
+            ((('docker', 'pussh', image_ref, 'hello-vm.exe.xyz')), {'cwd': app_dpath, 'env': {}}),
             (
                 (
                     (
                         'docker',
                         'compose',
                         '-f',
-                        tmp_path.joinpath('compose.yaml').name,
+                        'compose.yaml',
                         '-f',
-                        tmp_path.joinpath('compose.server.yaml').name,
+                        'compose.server.yaml',
                         'up',
                         '-d',
                         '--wait',
@@ -89,7 +92,7 @@ class TestDeploy:
                         'web',
                     )
                 ),
-                {'cwd': tmp_path, 'env': compose_env},
+                {'cwd': app_dpath, 'env': compose_env, 'capture': False, 'check': True},
             ),
             (
                 (
@@ -97,13 +100,13 @@ class TestDeploy:
                         'docker',
                         'compose',
                         '-f',
-                        tmp_path.joinpath('compose.yaml').name,
+                        'compose.yaml',
                         '-f',
-                        tmp_path.joinpath('compose.server.yaml').name,
+                        'compose.server.yaml',
                         'ps',
                     )
                 ),
-                {'capture': True, 'cwd': tmp_path, 'env': compose_env},
+                {'cwd': app_dpath, 'env': compose_env, 'capture': True, 'check': True},
             ),
         ]
         assert capsys.readouterr().out == (
@@ -118,10 +121,7 @@ class TestDeploy:
             'Deploy complete.\n'
         )
 
-    def test_run_starts_contingent_services_before_always_services(self, tmp_path):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
-
+    def test_run_starts_contingent_services_before_always_services(self, app_dpath):
         calls = []
 
         def fake_sub_run(*args, **kwargs):
@@ -145,7 +145,7 @@ class TestDeploy:
         ):
             Deploy(
                 config_opts=make_config_opts(
-                    tmp_path,
+                    app_dpath,
                     services={
                         'db': {'deploy': 'contingent'},
                         'web': {},
@@ -172,10 +172,13 @@ class TestDeploy:
                 'db',
             ),
             {
-                'cwd': tmp_path,
+                'cwd': app_dpath,
+                'capture': False,
+                'check': True,
                 'env': {
                     'COMPOSE_PROJECT_NAME': 'hello',
                     'DOCKER_HOST': 'ssh://hello-vm.exe.xyz',
+                    'DOCKER_CONTEXT': '',
                     'LEXE_IMAGE': 'hello:v2026-04-19-abcdef1',
                 },
             },
@@ -199,10 +202,13 @@ class TestDeploy:
                 'schedule',
             ),
             {
-                'cwd': tmp_path,
+                'cwd': app_dpath,
+                'capture': False,
+                'check': True,
                 'env': {
                     'COMPOSE_PROJECT_NAME': 'hello',
                     'DOCKER_HOST': 'ssh://hello-vm.exe.xyz',
+                    'DOCKER_CONTEXT': '',
                     'LEXE_IMAGE': 'hello:v2026-04-19-abcdef1',
                 },
             },
@@ -212,10 +218,7 @@ class TestDeploy:
         assert always_call in calls
         assert calls.index(contingent_call) < calls.index(always_call)
 
-    def test_run_stops_exclusive_services_before_pre_start_hooks(self, tmp_path):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
-
+    def test_run_stops_exclusive_services_before_pre_start_hooks(self, app_dpath):
         calls = []
 
         def fake_sub_run(*args, **kwargs):
@@ -239,7 +242,7 @@ class TestDeploy:
         ):
             Deploy(
                 config_opts=make_config_opts(
-                    tmp_path,
+                    app_dpath,
                     services={
                         'db': {'deploy': 'contingent'},
                         'web': {'deploy': 'exclusive'},
@@ -260,10 +263,13 @@ class TestDeploy:
                 'web',
             ),
             {
-                'cwd': tmp_path,
+                'cwd': app_dpath,
+                'capture': False,
+                'check': True,
                 'env': {
                     'COMPOSE_PROJECT_NAME': 'hello',
                     'DOCKER_HOST': 'ssh://hello-vm.exe.xyz',
+                    'DOCKER_CONTEXT': '',
                     'LEXE_IMAGE': 'hello:v2026-04-19-abcdef1',
                 },
             },
@@ -287,10 +293,11 @@ class TestDeploy:
                 'echo pre',
             ),
             {
-                'cwd': tmp_path,
+                'cwd': app_dpath,
                 'env': {
                     'COMPOSE_PROJECT_NAME': 'hello',
                     'DOCKER_HOST': 'ssh://hello-vm.exe.xyz',
+                    'DOCKER_CONTEXT': '',
                     'LEXE_IMAGE': 'hello:v2026-04-19-abcdef1',
                 },
                 'capture': True,
@@ -302,10 +309,7 @@ class TestDeploy:
         assert hook_call in calls
         assert calls.index(stop_call) < calls.index(hook_call)
 
-    def test_run_restart_all_restarts_contingent_services(self, tmp_path):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
-
+    def test_run_restart_all_restarts_contingent_services(self, app_dpath):
         calls = []
 
         def fake_sub_run(*args, **kwargs):
@@ -329,7 +333,7 @@ class TestDeploy:
         ):
             Deploy(
                 config_opts=make_config_opts(
-                    tmp_path,
+                    app_dpath,
                     services={
                         'db': {'deploy': 'contingent'},
                         'web': {},
@@ -356,19 +360,19 @@ class TestDeploy:
                 'db',
             ),
             {
-                'cwd': tmp_path,
+                'cwd': app_dpath,
+                'capture': False,
+                'check': True,
                 'env': {
                     'COMPOSE_PROJECT_NAME': 'hello',
                     'DOCKER_HOST': 'ssh://hello-vm.exe.xyz',
+                    'DOCKER_CONTEXT': '',
                     'LEXE_IMAGE': 'hello:v2026-04-19-abcdef1',
                 },
             },
         ) in calls
 
-    def test_run_requires_clean_git_worktree_by_default(self, tmp_path):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
-
+    def test_run_requires_clean_git_worktree_by_default(self, app_dpath):
         def fake_sub_run(*args, **kwargs):
             if args == ('git', 'status', '--short'):
                 return CompletedProcess(args, 0, stdout=' M Dockerfile\n', stderr='')
@@ -378,12 +382,9 @@ class TestDeploy:
             patch('lexe.deploy.sub_run', side_effect=fake_sub_run),
             pytest.raises(Exception, match='Git working tree is dirty'),
         ):
-            Deploy(config_opts=make_config_opts(tmp_path)).run()
+            Deploy(config_opts=make_config_opts(app_dpath)).run()
 
-    def test_run_requires_direct_deploy_service(self, tmp_path):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
-
+    def test_run_requires_direct_deploy_service(self, app_dpath):
         def fake_sub_run(*args, **kwargs):
             if args == ('git', 'status', '--short'):
                 return CompletedProcess(args, 0, stdout='', stderr='')
@@ -395,15 +396,12 @@ class TestDeploy:
         ):
             Deploy(
                 config_opts=make_config_opts(
-                    tmp_path,
+                    app_dpath,
                     services={'db': {'deploy': 'contingent'}},
                 ),
             ).run()
 
-    def test_run_accepts_exclusive_service_as_direct_deploy_target(self, tmp_path):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
-
+    def test_run_accepts_exclusive_service_as_direct_deploy_target(self, app_dpath):
         calls = []
 
         def fake_sub_run(*args, **kwargs):
@@ -427,7 +425,7 @@ class TestDeploy:
         ):
             Deploy(
                 config_opts=make_config_opts(
-                    tmp_path,
+                    app_dpath,
                     services={'web': {'deploy': 'exclusive'}},
                 ),
             ).run()
@@ -450,19 +448,19 @@ class TestDeploy:
                 'web',
             ),
             {
-                'cwd': tmp_path,
+                'cwd': app_dpath,
+                'capture': False,
+                'check': True,
                 'env': {
                     'COMPOSE_PROJECT_NAME': 'hello',
                     'DOCKER_HOST': 'ssh://hello-vm.exe.xyz',
+                    'DOCKER_CONTEXT': '',
                     'LEXE_IMAGE': 'hello:v2026-04-19-abcdef1',
                 },
             },
         ) in calls
 
-    def test_run_appends_dirty_suffix_when_allowed(self, tmp_path, capsys):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
-
+    def test_run_appends_dirty_suffix_when_allowed(self, app_dpath, capsys):
         calls = []
 
         def fake_sub_run(*args, **kwargs):
@@ -484,17 +482,14 @@ class TestDeploy:
             ),
             patch('lexe.deploy.docker_client_env', return_value=nullcontext({})),
         ):
-            Deploy(config_opts=make_config_opts(tmp_path), allow_dirty=True).run()
+            Deploy(config_opts=make_config_opts(app_dpath), allow_dirty=True).run()
 
         image_ref = 'hello:v2026-04-19-abcdef1-dirty'
         assert ('docker', 'build', '-t', image_ref, '.') in [call[0] for call in calls]
         assert f'Deploying {image_ref} to hello-vm.exe.xyz.\n' in capsys.readouterr().out
 
-    def test_pussh_uses_the_shared_ssh_wrapper(self, tmp_path):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
-        key_fpath = tmp_path / 'test-key'
-        key_fpath.write_text('x')
+    def test_pussh_uses_the_shared_ssh_wrapper(self, app_dpath):
+        key_fpath = app_dpath / 'test-key'
         opts = CLIOpts(ssh_ident_fpath=key_fpath, no_ssh_host_key_check=True)
 
         calls = []
@@ -523,7 +518,7 @@ class TestDeploy:
         ):
             Deploy(
                 ConfigOpts(
-                    config=make_config_opts(tmp_path).config,
+                    config=make_config_opts(app_dpath).config,
                     opts=opts,
                 ),
             ).run()
@@ -531,16 +526,13 @@ class TestDeploy:
         docker_env.assert_called_once_with('hello-vm.exe.xyz', opts)
         assert calls[3] == (
             ('docker', 'pussh', 'hello:v2026-04-19-abcdef1', 'hello-vm.exe.xyz'),
-            {'cwd': tmp_path, 'env': {'PATH': '/tmp/test-bin'}},
+            {'cwd': app_dpath, 'env': {'PATH': '/tmp/test-bin'}},
         )
         compose_calls = [kwargs for args, kwargs in calls if args[:2] == ('docker', 'compose')]
         assert compose_calls
         assert all(kwargs['env']['PATH'] == '/tmp/test-bin' for kwargs in compose_calls)
 
-    def test_run_executes_hooks_for_direct_deploy_services_only(self, tmp_path, capsys):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
-
+    def test_run_executes_hooks_for_direct_deploy_services_only(self, app_dpath, capsys):
         calls = []
 
         def fake_sub_run(*args, **kwargs):
@@ -564,7 +556,7 @@ class TestDeploy:
         ):
             Deploy(
                 config_opts=make_config_opts(
-                    tmp_path,
+                    app_dpath,
                     services={
                         'db': {
                             'deploy': 'contingent',
@@ -614,10 +606,7 @@ class TestDeploy:
         assert not any(call[-3] == 'db' for call in hook_calls)
         assert 'Running pre-start hook 1 on service web: echo pre\n' in capsys.readouterr().out
 
-    def test_post_start_hook_failure_is_reported(self, tmp_path, capsys):
-        for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
-            (tmp_path / name).write_text('x')
-
+    def test_post_start_hook_failure_is_reported(self, app_dpath, capsys):
         def fake_sub_run(*args, **kwargs):
             if args == ('git', 'status', '--short'):
                 return CompletedProcess(args, 0, stdout='', stderr='')
@@ -647,7 +636,7 @@ class TestDeploy:
         ):
             Deploy(
                 config_opts=make_config_opts(
-                    tmp_path,
+                    app_dpath,
                     services={'web': {'hooks': {'start-post': 'echo post'}}},
                 ),
             ).run()

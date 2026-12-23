@@ -13,7 +13,21 @@ from lexe.procs import sub_run
 
 @pytest.fixture
 def integration_cli_opts(tmp_path) -> Iterator[CLIOpts]:
-    ssh_keys_dpath = Path(__file__).resolve().parents[1] / 'ssh-keys'
+    repo_dpath = Path(__file__).resolve().parents[2]
+    ssh_keys_dpath = repo_dpath / 'tests' / 'ssh-keys'
+    if not ssh_keys_dpath.exists():
+        worktrees = sub_run(
+            'git',
+            'worktree',
+            'list',
+            '--porcelain',
+            '-z',
+            cwd=repo_dpath,
+            capture=True,
+        ).stdout
+        main_worktree = worktrees.split('\0', 1)[0].removeprefix('worktree ')
+        ssh_keys_dpath = Path(main_worktree) / 'tests' / 'ssh-keys'
+
     ssh_key_fpath = ssh_keys_dpath / 'id_lexe_exe_dev_tests'
     if not ssh_key_fpath.is_file():
         pytest.fail(f'Missing dedicated exe.dev test SSH key: {ssh_key_fpath}')

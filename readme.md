@@ -69,16 +69,31 @@ From zero to hero (passing tests that is):
    `nox`
 
 
+### Abra workspaces
+
+With [Abra](https://github.com/rsyring/agent-branch) installed, run
+`abra create my-change` from the main checkout. Abra creates a sibling worktree
+and runs the `abra-post-create` mise task to sync its Python environment from
+`uv.lock`.
+
+Run `abra run-hook my-change post-create` to repeat setup or
+`abra teardown my-change` to remove the workspace when you're done.
+
+
 ### SSH integration tests
 
-`pytest -m integration` creates and removes the VMs named in `examples/hello` and
-`examples/flask`. If either name is already in use, the corresponding test fails.
+`pytest -m integration` creates and removes VMs for the Hello and Flask examples.
+Each checkout gets a suffix for its test VM names and locally built Docker images,
+so the suite can run in parallel from different worktrees. A test fails if its
+VM name is already in use. If a run was interrupted, check for leftover test VMs
+before tearing down the worktree. A rerun reports any existing test VM by name.
 
 Place the dedicated private key at `tests/ssh-keys/id_lexe_exe_dev_tests` and register
 its public key with the exe.dev test account. The key directory is gitignored.
 Put a trusted `exe.dev` host-key entry in `tests/ssh-keys/known_hosts`, using the
 [published exe.dev fingerprints](https://exe.dev/docs/faq/host-key) to verify it.
-The suite uses these files with an isolated OpenSSH config.
+The suite uses these files with an isolated OpenSSH config. A worktree without its own
+`tests/ssh-keys` directory uses the one in the main checkout.
 
 
 ### Versions

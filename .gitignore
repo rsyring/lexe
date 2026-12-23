@@ -28,6 +28,7 @@ node_modules
 
 
 # Local dev files
+/abra-state.json
 /mise.local.toml
 /tmp
 

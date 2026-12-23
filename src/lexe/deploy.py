@@ -107,11 +107,10 @@ class Deploy:
         pre_start_hooks = self.service_hooks('start_pre', deploy_service_names)
         image_ref = self.image_ref(dirty)
         compose_env = self.compose_environment(docker_host, docker_env) | {'LEXE_IMAGE': image_ref}
-        if self.config.deploy.env_config:
-            self.validate_compose_model(
-                compose_env,
-                service_names=contingent_service_names + deploy_service_names,
-            )
+        services = self.validate_compose_model(
+            compose_env,
+            service_names=contingent_service_names + deploy_service_names,
+        )
         click.echo(f'Deploying {image_ref} to {self.remote_host}.')
 
         click.echo('Building image locally...')
@@ -140,6 +139,12 @@ class Deploy:
             compose_env,
             abort_on_failure=False,
         )
+
+        if contingent_service_names and not self.restart_all:
+            self.warn_on_contingent_restart_policy_drift(
+                {name: services[name] for name in contingent_service_names},
+                docker_env | {'DOCKER_HOST': docker_host, 'DOCKER_CONTEXT': ''},
+            )
 
         click.echo('Remote compose status:')
         status_args = ('ps',)
@@ -185,10 +190,16 @@ class Deploy:
             manifest=manifest,
         )
         try:
-            services = json.loads(result.stdout).get('services', {})
+            model = json.loads(result.stdout)
         except json.JSONDecodeError:
             raise click.ClickException('Could not read the validated Compose model.') from None
-        if any(
+        services = model.get('services') if isinstance(model, dict) else None
+        if not isinstance(services, dict):
+            raise click.ClickException('Could not read the validated Compose services.')
+        if unselected := sorted(set(service_names) - services.keys()):
+            names = ', '.join(unselected)
+            raise click.ClickException(f'Compose did not resolve requested services: {names}.')
+        if (self.compose_only or self.config.deploy.env_config) and any(
             value is None
             for service in services.values()
             for value in service.get('environment', {}).values()
@@ -197,7 +208,102 @@ class Deploy:
                 'Compose has unset pass-through environment variables. '
                 'Set them in env-config or provide defaults in the manifest.',
             )
+        missing = sorted(
+            name
+            for name, service in services.items()
+            if self.compose_restart_policy(service) is None
+        )
+        if missing:
+            names = ', '.join(missing)
+            raise click.ClickException(
+                f'Missing restart policy for Compose services {names}. '
+                'Set restart: unless-stopped for long-running services, restart: "no" '
+                'to opt out, or set deploy.restart_policy.condition. '
+                'A deploy.restart_policy block overrides restart and must specify condition.',
+            )
         return services
+
+    def compose_restart_policy(self, service: dict) -> tuple[str, int] | None:
+        deployment_policy = (service.get('deploy') or {}).get('restart_policy')
+        if deployment_policy is not None:
+            # Compose passes this condition to Docker even if service-level restart is set.
+            if not (condition := deployment_policy.get('condition')):
+                return None
+            retries = deployment_policy.get('max_attempts') or 0
+        elif restart := service.get('restart'):
+            condition, _, attempts = restart.partition(':')
+            retries = int(attempts) if attempts.isdecimal() else 0
+        else:
+            return None
+        return {'none': 'no', 'any': 'always'}.get(condition, condition), retries
+
+    def warn_on_contingent_restart_policy_drift(
+        self,
+        services: dict[str, dict],
+        docker_env: dict[str, str],
+    ) -> None:
+        try:
+            listed = sub_run(
+                'docker',
+                'container',
+                'ls',
+                '--all',
+                '--no-trunc',
+                '--filter',
+                f'label=com.docker.compose.project={self.app_name}',
+                '--filter',
+                'label=com.docker.compose.oneoff=False',
+                '--format',
+                '{{.ID}}\t{{.Label "com.docker.compose.service"}}',
+                capture=True,
+                env=docker_env,
+            )
+            containers = {
+                container: name
+                for container, _, name in (
+                    row.partition('\t') for row in listed.stdout.splitlines()
+                )
+                if name in services
+            }
+            if not containers:
+                return
+
+            details = sub_run(
+                'docker',
+                'container',
+                'inspect',
+                '--format',
+                '{{.Id}}\t{{.HostConfig.RestartPolicy.Name}}\t'
+                '{{.HostConfig.RestartPolicy.MaximumRetryCount}}',
+                *containers,
+                capture=True,
+                env=docker_env,
+            )
+            actual = {
+                container: (policy or 'no', int(retries))
+                for container, policy, retries in (
+                    row.split('\t') for row in details.stdout.splitlines()
+                )
+            }
+            changed = {
+                name
+                for container, name in containers.items()
+                if actual[container] != self.compose_restart_policy(services[name])
+            }
+        except CalledProcessError, KeyError, ValueError:
+            click.echo(
+                'Warning: Could not verify restart policies on contingent containers.',
+                err=True,
+            )
+            return
+
+        if changed:
+            names = ', '.join(sorted(changed))
+            click.echo(
+                f'Warning: Contingent services {names} retain a different restart policy. '
+                'Run lexe deploy --restart-all to recreate them.',
+                err=True,
+            )
 
     def compose_manifest(self) -> str:
         if self.allow_dirty or self.restart_all:
@@ -246,7 +352,8 @@ class Deploy:
         check: bool = True,
     ) -> CompletedProcess[str]:
         command = ('docker', *self.compose_args(), *args)
-        private_output = self.compose_only or bool(self.config.deploy.env_config)
+        private_deploy = self.compose_only or bool(self.config.deploy.env_config)
+        private_output = private_deploy or args[0] == 'config'
         stdin = {'input': manifest, 'encoding': 'utf-8'} if manifest is not None else {}
         if private_output and manifest is None:
             stdin['stdin'] = DEVNULL
@@ -263,17 +370,23 @@ class Deploy:
             if not private_output:
                 raise
             raise click.ClickException(f'Could not run Compose {args[0]}.') from None
-        if args[0] == 'config' and private_output:
+        if args[0] == 'config' and (private_deploy or result.returncode):
             stderr = result.stderr or ''
-            variables = sorted(
-                set(UNSET_COMPOSE_VAR.findall(stderr)) | set(REQUIRED_COMPOSE_VAR.findall(stderr)),
-            )
+            variables = set(REQUIRED_COMPOSE_VAR.findall(stderr))
+            if private_deploy:
+                variables.update(UNSET_COMPOSE_VAR.findall(stderr))
             if variables:
-                raise click.ClickException(f'Missing Compose variables: {", ".join(variables)}.')
+                names = ', '.join(sorted(variables))
+                raise click.ClickException(f'Missing Compose variables: {names}.')
         if result.returncode and check:
             message = f'Compose {args[0]} failed (exit {result.returncode}).'
             if args[0] != 'config':
                 message += ' Run lexe status to see service state.'
+            elif not private_deploy:
+                message += (
+                    ' From the project directory, set LEXE_IMAGE to your image tag and run '
+                    'docker compose -f compose.yaml -f compose.server.yaml config --quiet.'
+                )
             raise click.ClickException(message)
         return result
 

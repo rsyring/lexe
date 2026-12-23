@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 import json
+from subprocess import CompletedProcess
 import time
 
 import click
@@ -9,6 +10,38 @@ from lexe.procs import ssh
 
 
 CONTAINERD_SNAPSHOTTER_STATUS = 'io.containerd.snapshotter.v1'
+
+APT_UPDATE_CONFIG = '/etc/apt/apt.conf.d/zz-lexe-automatic-updates'
+APT_UPDATE_TIMERS = ('apt-daily.timer', 'apt-daily-upgrade.timer')
+APT_UPDATE_OPTIONS = {
+    'APT::Periodic::Enable': '1',
+    'APT::Periodic::Update-Package-Lists': '1',
+    'APT::Periodic::Unattended-Upgrade': '1',
+    'Unattended-Upgrade::OnlyOnACPower': 'false',
+    'Unattended-Upgrade::Automatic-Reboot': 'true',
+    'Unattended-Upgrade::Automatic-Reboot-WithUsers': 'true',
+    'Unattended-Upgrade::Automatic-Reboot-Time': '03:30',
+}
+APT_UPDATE_ORIGINS = (
+    '${distro_id}:${distro_codename}',
+    '${distro_id}:${distro_codename}-security',
+    '${distro_id}:${distro_codename}-updates',
+    '${distro_id}ESMApps:${distro_codename}-apps-security',
+    '${distro_id}ESM:${distro_codename}-infra-security',
+)
+
+WRITE_APT_UPDATE_CONFIG = r"""
+config=$1
+contents=$(cat)
+if printf '%s\n' "$contents" | cmp -s "$config" -; then
+    exit 0
+fi
+pending=$(mktemp "${config%/*}/.${config##*/}.XXXXXX")
+trap 'rm -f -- "$pending"' EXIT
+printf '%s\n' "$contents" > "$pending"
+chmod 644 "$pending"
+mv -T -- "$pending" "$config"
+"""
 
 
 @dataclass(frozen=True)
@@ -70,6 +103,19 @@ class ExeDev:
     def host_ssh(self, vm_name: str, *args, **kwargs):
         return ssh(self.vm_ssh_dest(vm_name), *args, opts=self.opts, **kwargs)
 
+    def checked_host_ssh(
+        self,
+        vm_name: str,
+        *command: str,
+        action: str | None = None,
+        **kwargs,
+    ) -> CompletedProcess[str]:
+        result = self.host_ssh(vm_name, *command, capture=True, check=False, **kwargs)
+        if result.returncode:
+            description = (action,) if action else command
+            raise click.ClickException(self.host_ssh_failure_message(vm_name, description, result))
+        return result
+
     def wait_for_ssh(self, vm_name: str) -> None:
         deadline = time.monotonic() + self.wait_timeout_seconds
 
@@ -87,6 +133,135 @@ class ExeDev:
             time.sleep(self.wait_interval_seconds)
 
         raise click.ClickException(f'Timed out waiting for SSH reachability on {vm_name!r}.')
+
+    def ensure_automatic_updates(self, vm_name: str) -> None:
+        self.ensure_unattended_upgrades_package(vm_name)
+
+        # APT appends list values across files unless the existing lists are cleared.
+        config = '\n'.join(
+            (
+                *(f'{key} "{value}";' for key, value in APT_UPDATE_OPTIONS.items()),
+                '#clear Unattended-Upgrade::Allowed-Origins;',
+                '#clear Unattended-Upgrade::Origins-Pattern;',
+                'Unattended-Upgrade::Allowed-Origins {',
+                *(f'    "{origin}";' for origin in APT_UPDATE_ORIGINS),
+                '};',
+                '',
+            ),
+        )
+        self.checked_host_ssh(
+            vm_name,
+            'sudo',
+            '-n',
+            'sh',
+            '-ec',
+            WRITE_APT_UPDATE_CONFIG,
+            'sh',
+            APT_UPDATE_CONFIG,
+            action=f'write APT policy at {APT_UPDATE_CONFIG}',
+            input=config,
+        )
+        self.verify_apt_update_policy(vm_name)
+
+        if self.apt_update_timers_ready(vm_name):
+            return
+
+        systemctl = ('sudo', '-n', 'systemctl')
+        self.checked_host_ssh(vm_name, *systemctl, 'unmask', *APT_UPDATE_TIMERS)
+        self.checked_host_ssh(vm_name, *systemctl, 'enable', '--now', *APT_UPDATE_TIMERS)
+        if not self.apt_update_timers_ready(vm_name):
+            timers = ', '.join(APT_UPDATE_TIMERS)
+            raise click.ClickException(
+                f'APT timers on {vm_name!r} are not enabled and active: {timers}.',
+            )
+
+    def ensure_unattended_upgrades_package(self, vm_name: str) -> None:
+        query = ('dpkg-query', '-W', '-f=${db:Status-Status}', 'unattended-upgrades')
+        result = self.host_ssh(vm_name, *query, capture=True, check=False)
+        if result.returncode == 0 and result.stdout.strip() == 'installed':
+            return
+        if result.returncode not in (0, 1):
+            raise click.ClickException(self.host_ssh_failure_message(vm_name, query, result))
+
+        update = (
+            'sudo',
+            '-n',
+            'env',
+            'LC_ALL=C',
+            'apt-get',
+            '-o',
+            'APT::Update::Error-Mode=any',
+            'update',
+        )
+        deadline = time.monotonic() + self.wait_timeout_seconds
+        while True:
+            result = self.host_ssh(vm_name, *update, capture=True, check=False)
+            if result.returncode == 0:
+                break
+            if 'Could not get lock' not in result.stderr or time.monotonic() >= deadline:
+                raise click.ClickException(self.host_ssh_failure_message(vm_name, update, result))
+            time.sleep(self.wait_interval_seconds)
+
+        self.checked_host_ssh(
+            vm_name,
+            'sudo',
+            '-n',
+            'env',
+            'DEBIAN_FRONTEND=noninteractive',
+            'apt-get',
+            '-o',
+            f'DPkg::Lock::Timeout={self.wait_timeout_seconds}',
+            'install',
+            '-y',
+            '--no-install-recommends',
+            'unattended-upgrades',
+        )
+
+    def verify_apt_update_policy(self, vm_name: str) -> None:
+        result = self.checked_host_ssh(
+            vm_name,
+            'sudo',
+            '-n',
+            'apt-config',
+            'dump',
+            '--format',
+            '%f=%v%n',
+            'APT::Periodic',
+            'Unattended-Upgrade',
+        )
+        entries = [line.partition('=') for line in result.stdout.splitlines()]
+        effective = {key.lower(): value for key, separator, value in entries if separator}
+        mismatches = [
+            f'{key} must be {value!r}'
+            for key, value in APT_UPDATE_OPTIONS.items()
+            if effective.get(key.lower()) != value
+        ]
+        allowed = 'unattended-upgrade::allowed-origins'
+        patterns = 'unattended-upgrade::origins-pattern'
+        origins = {value for key, _, value in entries if key.lower().startswith(f'{allowed}::')}
+        if origins != set(APT_UPDATE_ORIGINS) or any(
+            value
+            for key, value in effective.items()
+            if key == patterns or key.startswith(f'{patterns}::')
+        ):
+            mismatches.append('unattended upgrades must allow only the configured Ubuntu origins')
+        if mismatches:
+            details = '\n'.join(mismatches)
+            raise click.ClickException(f'Unexpected APT update policy on {vm_name!r}.\n{details}')
+
+    def apt_update_timers_ready(self, vm_name: str) -> bool:
+        result = self.checked_host_ssh(
+            vm_name,
+            'systemctl',
+            'show',
+            '--property=ActiveState,UnitFileState',
+            *APT_UPDATE_TIMERS,
+        )
+        states = result.stdout.strip().split('\n\n')
+        expected = {'ActiveState=active', 'UnitFileState=enabled'}
+        return len(states) == len(APT_UPDATE_TIMERS) and all(
+            set(state.splitlines()) == expected for state in states
+        )
 
     def ensure_docker(self, vm_name: str) -> None:
         deadline = time.monotonic() + self.wait_timeout_seconds
@@ -106,6 +281,18 @@ class ExeDev:
             time.sleep(self.wait_interval_seconds)
 
         raise click.ClickException(f'Timed out waiting for Docker availability on {vm_name!r}.')
+
+    def ensure_docker_at_boot(self, vm_name: str) -> None:
+        state = self.checked_host_ssh(
+            vm_name,
+            'systemctl',
+            'show',
+            '--property=UnitFileState',
+            '--value',
+            'docker.service',
+        )
+        if state.stdout.strip() != 'enabled':
+            self.checked_host_ssh(vm_name, 'sudo', '-n', 'systemctl', 'enable', 'docker.service')
 
     def docker_driver_status(self, vm_name: str, *, check: bool):
         return self.host_ssh(
@@ -231,6 +418,10 @@ class Provision:
             self.exe_dev.ensure_docker(self.vm_host_name)
         else:
             self.prepare_build_vm()
+
+        self.exe_dev.ensure_docker_at_boot(self.vm_host_name)
+        click.echo('Ensuring automatic host updates...')
+        self.exe_dev.ensure_automatic_updates(self.vm_host_name)
 
         if self.config.public:
             if self.config.project.deploy_mode == 'compose' and self.config.public.port:

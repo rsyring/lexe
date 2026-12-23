@@ -1,3 +1,4 @@
+from functools import partial
 from hashlib import blake2s
 import json
 from pathlib import Path
@@ -12,7 +13,7 @@ import yaml
 from lexe.cli import main
 from lexe.config import ConfigOpts, LexeConfig
 from lexe.deploy import Deploy
-from lexe.provision import Destroy, ExeDev, Provision
+from lexe.provision import APT_UPDATE_CONFIG, Destroy, ExeDev, Provision
 
 
 REPO_DPATH = Path(__file__).resolve().parents[2]
@@ -120,6 +121,82 @@ class TestHello:
     def test_deploy(self, provisioned_app):
         Deploy(provisioned_app, allow_dirty=True).run()
 
+    def test_automatic_host_updates(self, provisioned_app):
+        exe_dev = ExeDev(opts=provisioned_app.opts)
+        vm_name = provisioned_app.config.project.vm_host
+        run = partial(exe_dev.host_ssh, vm_name, capture=True)
+        timers = ('apt-daily.timer', 'apt-daily-upgrade.timer')
+        expected_settings = {
+            'APT::Periodic::Enable=1',
+            'APT::Periodic::Update-Package-Lists=1',
+            'APT::Periodic::Unattended-Upgrade=1',
+            'Unattended-Upgrade::OnlyOnACPower=false',
+            'Unattended-Upgrade::Automatic-Reboot=true',
+            'Unattended-Upgrade::Automatic-Reboot-WithUsers=true',
+            'Unattended-Upgrade::Automatic-Reboot-Time=03:30',
+        }
+        expected_origins = {
+            '${distro_id}:${distro_codename}',
+            '${distro_id}:${distro_codename}-security',
+            '${distro_id}:${distro_codename}-updates',
+            '${distro_id}ESMApps:${distro_codename}-apps-security',
+            '${distro_id}ESM:${distro_codename}-infra-security',
+        }
+
+        def assert_updates_scheduled() -> None:
+            effective = run(
+                'sudo',
+                '-n',
+                'apt-config',
+                'dump',
+                '--format',
+                '%f=%v%n',
+                'APT::Periodic',
+                'Unattended-Upgrade',
+            ).stdout.splitlines()
+            assert expected_settings <= set(effective)
+            origins_prefix = 'Unattended-Upgrade::Allowed-Origins::='
+            assert {
+                line.removeprefix(origins_prefix)
+                for line in effective
+                if line.startswith(origins_prefix)
+            } == expected_origins
+            assert not any(
+                line.startswith('Unattended-Upgrade::Origins-Pattern::=') for line in effective
+            )
+
+            for timer in timers:
+                output = run(
+                    'systemctl',
+                    'show',
+                    '--property=ActiveState,UnitFileState,NextElapseUSecRealtime,Unit',
+                    timer,
+                ).stdout
+                properties = dict(line.split('=', 1) for line in output.splitlines())
+                assert properties['UnitFileState'] == 'enabled', timer
+                assert properties['ActiveState'] == 'active', timer
+                assert properties['NextElapseUSecRealtime'] not in ('', 'n/a', '0'), timer
+
+                service = timer.replace('.timer', '.service')
+                assert properties['Unit'] == service
+                load_state = run('systemctl', 'show', '--property=LoadState', '--value', service)
+                assert load_state.stdout.strip() == 'loaded', service
+
+        assert_updates_scheduled()
+        run('sudo', '-n', 'systemctl', 'disable', '--now', *timers)
+        dry_run = run('sudo', '-n', 'env', 'LC_ALL=C', 'unattended-upgrade', '--dry-run', '-v')
+        assert 'Allowed origins are:' in dry_run.stdout + dry_run.stderr
+
+        run(
+            'sudo',
+            '-n',
+            'tee',
+            APT_UPDATE_CONFIG,
+            input='APT::Periodic::Enable "0";\n',
+        )
+        Provision(provisioned_app, exe_dev=exe_dev).run()
+        assert_updates_scheduled()
+
 
 @pytest.mark.integration
 class TestFlask:
@@ -180,7 +257,7 @@ class TestCompose:
             APP_TEST_EMPTY='${APP_TEST_EMPTY?required}',
             APP_TEST_LITERAL='${APP_TEST_LITERAL:?required}',
         )
-        compose_model['services']['orphan'] = {'image': web['image']}
+        compose_model['services']['orphan'] = {'image': web['image'], 'restart': 'no'}
         compose_fpath.write_text(yaml.safe_dump(compose_model))
 
         env_fpath = config.project.path / 'env-config.yaml'

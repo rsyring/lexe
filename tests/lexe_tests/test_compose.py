@@ -129,7 +129,14 @@ class TestDeploymentEnvironment:
                 assert values['APP_TEST_VALUE'] == 'flask-example-value'
                 assert values['COMPOSE_DISABLE_ENV_FILE'] == '1'
                 if args[-5:] == ('config', '--format', 'json', 'redis', 'web'):
-                    stdout = '{"services":{"web":{"image":"flask:example"}}}'
+                    stdout = json.dumps(
+                        {
+                            'services': {
+                                'web': {'image': 'flask:example', 'restart': 'unless-stopped'},
+                                'redis': {'image': 'redis:alpine', 'restart': 'unless-stopped'},
+                            },
+                        },
+                    )
             else:
                 assert 'APP_TEST_VALUE' not in values
             return CompletedProcess(args, 0, stdout=stdout, stderr='')
@@ -179,7 +186,7 @@ class TestComposeDeploy:
             docker.return_value = CompletedProcess(
                 ('docker',),
                 0,
-                stdout='{"services":{"web":{"image":"nginx:alpine"}}}',
+                stdout='{"services":{"web":{"image":"nginx:alpine","restart":"unless-stopped"}}}',
             )
             deploy.run()
 
@@ -238,6 +245,7 @@ class TestComposeDeploy:
             'services': {
                 'web': {
                     'image': 'nginx:alpine',
+                    'restart': 'unless-stopped',
                     'volumes': [{'type': 'bind', **source}],
                 },
             },
@@ -251,6 +259,20 @@ class TestComposeDeploy:
         ):
             deploy.run()
         docker.assert_called_once()
+
+    def test_missing_restart_policy_stops_before_startup(self, deploy):
+        rendered = '{"services":{"web":{"image":"nginx:alpine"}}}'
+        with (
+            patch(
+                'lexe.deploy.sub_run',
+                return_value=CompletedProcess(('docker',), 0, stdout=rendered),
+            ) as docker,
+            pytest.raises(click.ClickException, match=r'Missing restart policy.*web'),
+        ):
+            deploy.run()
+
+        docker.assert_called_once()
+        assert 'config' in docker.call_args.args
 
     @pytest.mark.parametrize(
         ('manifest', 'error'),
@@ -307,6 +329,72 @@ class TestComposeDeploy:
         assert service['volumes'][0]['source'] == '/srv/lexe/compose-example/test'
         assert service['environment'] == {'APP_VALUE': env['APP_VALUE'], 'APP_EMPTY': ''}
         assert resolve_environment(config) == {}
+
+    @pytest.mark.usefixtures('compose_cli')
+    def test_build_model_uses_server_restart_policy(self, tmp_path):
+        (tmp_path / 'compose.yaml').write_text(
+            'services:\n  web:\n    image: "${LEXE_IMAGE:?required}"\n    restart: always\n',
+        )
+        (tmp_path / 'compose.server.yaml').write_text(
+            'services:\n  web:\n    restart: "${WEB_RESTART:?required}"\n',
+        )
+        config = LexeConfig.model_validate(
+            {
+                'project': {'path': tmp_path, 'name': 'restart-check', 'vm-host': 'demo-vm'},
+                'services': {'web': {}},
+            },
+        )
+        deploy = Deploy(ConfigOpts(config, CLIOpts()))
+        env = deploy.compose_environment('unix:///lexe-validation-test.sock', {}) | {
+            'LEXE_IMAGE': 'nginx:alpine',
+            'WEB_RESTART': 'unless-stopped',
+        }
+        services = deploy.validate_compose_model(env, service_names=('web',))
+        assert deploy.compose_restart_policy(services['web']) == ('unless-stopped', 0)
+
+    @pytest.mark.parametrize(
+        ('service', 'expected'),
+        [
+            (
+                {
+                    'restart': 'always',
+                    'deploy': {'restart_policy': {'condition': 'on-failure', 'max_attempts': 2}},
+                },
+                ('on-failure', 2),
+            ),
+            ({'restart': 'always', 'deploy': {'restart_policy': {'delay': '5s'}}}, None),
+            ({'deploy': {'restart_policy': {'condition': 'any'}}}, ('always', 0)),
+            ({'deploy': {'restart_policy': {'condition': 'none'}}}, ('no', 0)),
+            ({'restart': 'on-failure:3'}, ('on-failure', 3)),
+        ],
+    )
+    def test_restart_policy_precedence(self, deploy, service, expected):
+        assert deploy.compose_restart_policy(service) == expected
+
+    @pytest.mark.usefixtures('compose_cli')
+    @pytest.mark.parametrize(
+        ('policy', 'missing'),
+        [
+            ('    restart: "no"\n', False),
+            ('    deploy: {restart_policy: {condition: none}}\n', False),
+            ('    deploy: {restart_policy: {delay: 5s}}\n', True),
+            ('', True),
+        ],
+    )
+    def test_local_compose_checks_dependency_policy(self, deploy, policy, missing):
+        manifest = (
+            'services:\n  web:\n    image: nginx:alpine\n'
+            '    restart: unless-stopped\n    depends_on: [job]\n'
+            f'  job:\n    image: busybox\n{policy}'
+            '  inactive:\n    image: busybox\n    profiles: [maintenance]\n'
+        )
+        env = deploy.compose_environment('unix:///lexe-validation-test.sock', {})
+        if missing:
+            with pytest.raises(click.ClickException, match=r'Missing restart policy.*job'):
+                deploy.validate_compose_model(env, manifest=manifest)
+        else:
+            services = deploy.validate_compose_model(env, manifest=manifest)
+            assert set(services) == {'web', 'job'}
 
     @pytest.mark.usefixtures('compose_cli')
     @pytest.mark.parametrize(

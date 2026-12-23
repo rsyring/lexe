@@ -16,6 +16,14 @@ can accept the VM's key without prompting.
   host-key policy.
 
 
+## VM updates
+
+`lexe provision` enables daily Ubuntu package updates. When an update requires a
+reboot, the VM reboots at 03:30 in its local timezone, even with active SSH sessions.
+Package upgrades may also briefly restart services, including Docker, during the
+daily update run.
+
+
 ## Deploy modes
 
 Services support three deploy modes via `services.<name>.deploy`:

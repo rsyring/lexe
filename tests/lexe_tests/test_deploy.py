@@ -1,9 +1,11 @@
 from contextlib import nullcontext
 from datetime import date
+import json
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import DEVNULL, CalledProcessError, CompletedProcess
 from unittest.mock import patch
 
+import click
 import pytest
 
 from lexe.config import CLIOpts, ConfigOpts, LexeConfig
@@ -24,6 +26,14 @@ def make_config_opts(app_dpath, *, services=None) -> ConfigOpts:
         },
     )
     return ConfigOpts(config=config, opts=CLIOpts())
+
+
+def successful_deploy_command(args):
+    stdout = ''
+    if args[6:9] == ('config', '--format', 'json'):
+        services = {name: {'restart': 'unless-stopped'} for name in args[9:]}
+        stdout = json.dumps({'services': services})
+    return CompletedProcess(args, 0, stdout=stdout, stderr='')
 
 
 class TestDeploy:
@@ -47,7 +57,7 @@ class TestDeploy:
                     stdout='NAME SERVICE STATUS\nhello-web-1 web running(healthy)\n',
                     stderr='',
                 )
-            return CompletedProcess(args, 0, stdout='', stderr='')
+            return successful_deploy_command(args)
 
         with (
             patch('lexe.deploy.date', FakeDate),
@@ -71,6 +81,27 @@ class TestDeploy:
         assert calls == [
             ((('git', 'status', '--short')), {'capture': True, 'cwd': app_dpath}),
             ((('git', 'rev-parse', 'HEAD')), {'capture': True, 'cwd': app_dpath}),
+            (
+                (
+                    'docker',
+                    'compose',
+                    '-f',
+                    'compose.yaml',
+                    '-f',
+                    'compose.server.yaml',
+                    'config',
+                    '--format',
+                    'json',
+                    'web',
+                ),
+                {
+                    'cwd': app_dpath,
+                    'env': compose_env,
+                    'capture': True,
+                    'check': False,
+                    'stdin': DEVNULL,
+                },
+            ),
             ((('docker', 'build', '-t', image_ref, '.')), {'cwd': app_dpath}),
             ((('docker', 'pussh', image_ref, 'hello-vm.exe.xyz')), {'cwd': app_dpath, 'env': {}}),
             (
@@ -132,7 +163,7 @@ class TestDeploy:
                 return CompletedProcess(args, 0, stdout='abcdef1234567890\n', stderr='')
             if args[-1] == 'ps':
                 return CompletedProcess(args, 0, stdout='', stderr='')
-            return CompletedProcess(args, 0, stdout='', stderr='')
+            return successful_deploy_command(args)
 
         with (
             patch('lexe.deploy.date', FakeDate),
@@ -218,6 +249,143 @@ class TestDeploy:
         assert always_call in calls
         assert calls.index(contingent_call) < calls.index(always_call)
 
+    def test_missing_restart_policies_stop_before_build(self, app_dpath, capsys):
+        model = {
+            'services': {'web': {}, 'cache': {'restart': ''}, 'job': {'restart': 'no'}},
+            'private': 'rendered-secret-value',
+        }
+        results = [
+            CompletedProcess((), 0, stdout=''),
+            CompletedProcess((), 0, stdout='abcdef1234567890'),
+            CompletedProcess((), 0, stdout=json.dumps(model)),
+        ]
+        with (
+            patch('lexe.deploy.sub_run', side_effect=results) as command,
+            pytest.raises(click.ClickException, match='services cache, web') as failure,
+        ):
+            Deploy(make_config_opts(app_dpath)).run()
+
+        assert command.call_count == 3
+        assert command.call_args.args[-4:] == ('config', '--format', 'json', 'web')
+        assert command.call_args.kwargs['capture'] is True
+        assert command.call_args.kwargs['check'] is False
+        output = capsys.readouterr()
+        assert 'rendered-secret-value' not in f'{failure.value}{output.out}{output.err}'
+
+    def test_build_without_env_config_preserves_unset_values(self, app_dpath):
+        def run(*args, **kwargs):
+            if args == ('git', 'rev-parse', 'HEAD'):
+                return CompletedProcess(args, 0, stdout='abcdef1234567890')
+            if args[-4:] == ('config', '--format', 'json', 'web'):
+                model = {'services': {'web': {'restart': 'no', 'environment': {'OPTIONAL': None}}}}
+                return CompletedProcess(
+                    args,
+                    0,
+                    stdout=json.dumps(model),
+                    stderr='The "OPTIONAL" variable is not set. Defaulting to a blank string.',
+                )
+            return CompletedProcess(args, 0, stdout='')
+
+        with patch('lexe.deploy.sub_run', side_effect=run) as command:
+            Deploy(make_config_opts(app_dpath)).run()
+
+        assert any(call.args[:2] == ('docker', 'build') for call in command.call_args_list)
+
+    @pytest.mark.parametrize(
+        ('compose_error', 'message'),
+        [
+            (
+                'Additional property private-value is not allowed',
+                r'Compose config failed \(exit 1\)',
+            ),
+            (
+                (
+                    'error while interpolating services.web.environment.DB: '
+                    'required variable DB_PASSWORD is missing a value: private-value'
+                ),
+                'Missing Compose variables: DB_PASSWORD',
+            ),
+        ],
+    )
+    def test_build_config_failure(self, app_dpath, capsys, compose_error, message):
+        warning = 'The "OPTIONAL" variable is not set. Defaulting to a blank string.'
+        results = [
+            CompletedProcess((), 0, stdout=''),
+            CompletedProcess((), 0, stdout='abcdef1234567890'),
+            CompletedProcess((), 1, stderr=f'{warning}\n{compose_error}\n'),
+        ]
+        with (
+            patch('lexe.deploy.sub_run', side_effect=results) as command,
+            pytest.raises(click.ClickException, match=message) as failure,
+        ):
+            Deploy(make_config_opts(app_dpath)).run()
+
+        assert command.call_count == 3
+        if 'Compose config failed' in str(failure.value):
+            assert 'config --quiet' in str(failure.value)
+        output = capsys.readouterr()
+        details = f'{failure.value}{output.out}{output.err}'
+        assert 'OPTIONAL' not in details
+        assert 'private-value' not in details
+
+    @pytest.mark.parametrize('outcome', ['matching', 'drift', 'inspect_failed'])
+    def test_reused_contingent_restart_policy(self, app_dpath, capsys, outcome):
+        model = {
+            'services': {
+                'db': {
+                    'deploy': {'restart_policy': {'condition': 'on-failure', 'max_attempts': 3}},
+                },
+                'web': {'restart': 'unless-stopped'},
+            },
+        }
+
+        def run(*args, **kwargs):
+            if args == ('git', 'rev-parse', 'HEAD'):
+                return CompletedProcess(args, 0, stdout='abcdef1234567890')
+            if args[-5:] == ('config', '--format', 'json', 'db', 'web'):
+                return CompletedProcess(args, 0, stdout=json.dumps(model))
+            if args[:3] == ('docker', 'container', 'ls'):
+                assert 'label=com.docker.compose.project=hello' in args
+                assert 'label=com.docker.compose.oneoff=False' in args
+                return CompletedProcess(args, 0, stdout='db-1\tdb\ndb-2\tdb\nweb-1\tweb\n')
+            if args[:3] == ('docker', 'container', 'inspect'):
+                assert args[-2:] == ('db-1', 'db-2')
+                assert kwargs['env'] == {
+                    'DOCKER_HOST': 'ssh://hello-vm.exe.xyz',
+                    'DOCKER_CONTEXT': '',
+                }
+                if outcome == 'inspect_failed':
+                    raise CalledProcessError(1, args, stderr='private Docker error')
+                retries = 1 if outcome == 'drift' else 3
+                return CompletedProcess(
+                    args,
+                    0,
+                    stdout=f'db-1\ton-failure\t3\ndb-2\ton-failure\t{retries}\n',
+                )
+            return CompletedProcess(args, 0, stdout='')
+
+        with patch('lexe.deploy.sub_run', side_effect=run) as command:
+            Deploy(
+                make_config_opts(app_dpath, services={'db': {'deploy': 'contingent'}, 'web': {}}),
+            ).run()
+
+        calls = [call.args for call in command.call_args_list]
+        startup = next(i for i, args in enumerate(calls) if '--force-recreate' in args)
+        inspection = next(
+            i for i, args in enumerate(calls) if args[:3] == ('docker', 'container', 'inspect')
+        )
+        assert startup < inspection
+        output = capsys.readouterr()
+        assert 'Deploy complete.' in output.out
+        if outcome == 'matching':
+            assert not output.err
+        elif outcome == 'drift':
+            assert 'Contingent services db retain a different restart policy' in output.err
+            assert 'lexe deploy --restart-all' in output.err
+        else:
+            assert 'Could not verify restart policies' in output.err
+            assert 'private Docker error' not in output.err
+
     def test_run_stops_exclusive_services_before_pre_start_hooks(self, app_dpath):
         calls = []
 
@@ -229,7 +397,7 @@ class TestDeploy:
                 return CompletedProcess(args, 0, stdout='abcdef1234567890\n', stderr='')
             if args[-1] == 'ps':
                 return CompletedProcess(args, 0, stdout='', stderr='')
-            return CompletedProcess(args, 0, stdout='', stderr='')
+            return successful_deploy_command(args)
 
         with (
             patch('lexe.deploy.date', FakeDate),
@@ -320,7 +488,7 @@ class TestDeploy:
                 return CompletedProcess(args, 0, stdout='abcdef1234567890\n', stderr='')
             if args[-1] == 'ps':
                 return CompletedProcess(args, 0, stdout='', stderr='')
-            return CompletedProcess(args, 0, stdout='', stderr='')
+            return successful_deploy_command(args)
 
         with (
             patch('lexe.deploy.date', FakeDate),
@@ -342,6 +510,7 @@ class TestDeploy:
                 restart_all=True,
             ).run()
 
+        assert not any(args[:2] == ('docker', 'container') for args, _ in calls)
         assert (
             (
                 'docker',
@@ -412,7 +581,7 @@ class TestDeploy:
                 return CompletedProcess(args, 0, stdout='abcdef1234567890\n', stderr='')
             if args[-1] == 'ps':
                 return CompletedProcess(args, 0, stdout='', stderr='')
-            return CompletedProcess(args, 0, stdout='', stderr='')
+            return successful_deploy_command(args)
 
         with (
             patch('lexe.deploy.date', FakeDate),
@@ -471,7 +640,7 @@ class TestDeploy:
                 return CompletedProcess(args, 0, stdout='abcdef1234567890\n', stderr='')
             if args[-1] == 'ps':
                 return CompletedProcess(args, 0, stdout='', stderr='')
-            return CompletedProcess(args, 0, stdout='', stderr='')
+            return successful_deploy_command(args)
 
         with (
             patch('lexe.deploy.date', FakeDate),
@@ -502,7 +671,7 @@ class TestDeploy:
                 return CompletedProcess(args, 0, stdout='abcdef1234567890\n', stderr='')
             if args[-1] == 'ps':
                 return CompletedProcess(args, 0, stdout='', stderr='')
-            return CompletedProcess(args, 0, stdout='', stderr='')
+            return successful_deploy_command(args)
 
         with (
             patch('lexe.deploy.date', FakeDate),
@@ -524,10 +693,10 @@ class TestDeploy:
             ).run()
 
         docker_env.assert_called_once_with('hello-vm.exe.xyz', opts)
-        assert calls[3] == (
+        assert (
             ('docker', 'pussh', 'hello:v2026-04-19-abcdef1', 'hello-vm.exe.xyz'),
             {'cwd': app_dpath, 'env': {'PATH': '/tmp/test-bin'}},
-        )
+        ) in calls
         compose_calls = [kwargs for args, kwargs in calls if args[:2] == ('docker', 'compose')]
         assert compose_calls
         assert all(kwargs['env']['PATH'] == '/tmp/test-bin' for kwargs in compose_calls)
@@ -543,7 +712,7 @@ class TestDeploy:
                 return CompletedProcess(args, 0, stdout='abcdef1234567890\n', stderr='')
             if args[-1] == 'ps':
                 return CompletedProcess(args, 0, stdout='', stderr='')
-            return CompletedProcess(args, 0, stdout='', stderr='')
+            return successful_deploy_command(args)
 
         with (
             patch('lexe.deploy.date', FakeDate),
@@ -623,7 +792,7 @@ class TestDeploy:
                 '--rm',
             ):
                 return CompletedProcess(args, 12, stdout='bad stdout\n', stderr='bad stderr\n')
-            return CompletedProcess(args, 0, stdout='', stderr='')
+            return successful_deploy_command(args)
 
         with (
             patch('lexe.deploy.date', FakeDate),

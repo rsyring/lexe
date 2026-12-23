@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+from stat import S_IMODE
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
@@ -8,7 +9,8 @@ import click
 import pytest
 
 from lexe.config import CLIOpts, ConfigOpts, LexeConfig
-from lexe.provision import Destroy, ExeDev, Provision
+from lexe.procs import sub_run
+from lexe.provision import WRITE_APT_UPDATE_CONFIG, Destroy, ExeDev, Provision
 
 
 def make_config_opts(*, path: Path = Path('/repo/app'), public: bool = False) -> ConfigOpts:
@@ -36,8 +38,14 @@ class FakeExeDev:
     def wait_for_ssh(self, vm_name: str) -> None:
         self.calls.append(('wait_for_ssh', vm_name))
 
+    def ensure_automatic_updates(self, vm_name: str) -> None:
+        self.calls.append(('ensure_automatic_updates', vm_name))
+
     def ensure_docker(self, vm_name: str) -> None:
         self.calls.append(('ensure_docker', vm_name))
+
+    def ensure_docker_at_boot(self, vm_name: str) -> None:
+        self.calls.append(('ensure_docker_at_boot', vm_name))
 
     def ensure_containerd_image_store(self, vm_name: str) -> bool:
         self.calls.append(('ensure_containerd_image_store', vm_name))
@@ -58,8 +66,9 @@ class FakeExeDev:
 
 
 class TestProvision:
-    def test_compose_sets_proxy_port_after_docker_is_ready(self):
-        exe_dev = FakeExeDev(ensure_vm_result=True)
+    @pytest.mark.parametrize('created', [True, False])
+    def test_compose_prepares_vm_before_sharing(self, created):
+        exe_dev = FakeExeDev(ensure_vm_result=created)
         config = LexeConfig.model_validate(
             {
                 'project': {
@@ -78,6 +87,8 @@ class TestProvision:
             ('ensure_vm', 'demo-vm'),
             ('wait_for_ssh', 'demo-vm'),
             ('ensure_docker', 'demo-vm'),
+            ('ensure_docker_at_boot', 'demo-vm'),
+            ('ensure_automatic_updates', 'demo-vm'),
             ('proxy:9000', 'demo-vm'),
             ('make_public', 'demo-vm'),
         ]
@@ -95,6 +106,8 @@ class TestProvision:
             ('ensure_containerd_image_store', 'demo-vm'),
             ('ensure_docker', 'demo-vm'),
             ('verify_containerd_image_store', 'demo-vm'),
+            ('ensure_docker_at_boot', 'demo-vm'),
+            ('ensure_automatic_updates', 'demo-vm'),
             ('make_public', 'demo-vm'),
         ]
         assert capsys.readouterr().out == (
@@ -105,6 +118,7 @@ class TestProvision:
             'Enabled Docker containerd image store.\n'
             'Verifying Docker availability...\n'
             'Verifying Docker containerd image store...\n'
+            'Ensuring automatic host updates...\n'
             'Enabling public HTTP proxy.\n'
             'Provision complete.\n'
         )
@@ -120,6 +134,8 @@ class TestProvision:
             ('ensure_containerd_image_store', 'demo-vm'),
             ('ensure_docker', 'demo-vm'),
             ('verify_containerd_image_store', 'demo-vm'),
+            ('ensure_docker_at_boot', 'demo-vm'),
+            ('ensure_automatic_updates', 'demo-vm'),
         ]
         assert capsys.readouterr().out == (
             'Loaded lexe config for demo (demo-vm).\n'
@@ -129,8 +145,184 @@ class TestProvision:
             'Docker containerd image store already enabled.\n'
             'Verifying Docker availability...\n'
             'Verifying Docker containerd image store...\n'
+            'Ensuring automatic host updates...\n'
             'Provision complete.\n'
         )
+
+    def test_update_failure_stops_before_public_sharing(self, capsys):
+        exe_dev = FakeExeDev()
+        failure = click.ClickException('APT failed')
+        with (
+            patch.object(exe_dev, 'ensure_automatic_updates', side_effect=failure),
+            pytest.raises(click.ClickException, match='APT failed'),
+        ):
+            Provision(config_opts=make_config_opts(public=True), exe_dev=exe_dev).run()
+
+        assert ('make_public', 'demo-vm') not in exe_dev.calls
+        assert 'Provision complete.' not in capsys.readouterr().out
+
+
+class TestAutomaticUpdates:
+    @pytest.fixture
+    def policy(self):
+        return (
+            'APT::Periodic::Enable=1\n'
+            'APT::Periodic::Update-Package-Lists=1\n'
+            'APT::Periodic::Unattended-Upgrade=1\n'
+            'Unattended-Upgrade::OnlyOnACPower=false\n'
+            'Unattended-Upgrade::Automatic-Reboot=true\n'
+            'Unattended-Upgrade::Automatic-Reboot-WithUsers=true\n'
+            'Unattended-Upgrade::Automatic-Reboot-Time=03:30\n'
+            'Unattended-Upgrade::Allowed-Origins=\n'
+            'Unattended-Upgrade::Allowed-Origins::=${distro_id}:${distro_codename}\n'
+            'Unattended-Upgrade::Allowed-Origins::=${distro_id}:${distro_codename}-security\n'
+            'Unattended-Upgrade::Allowed-Origins::=${distro_id}:${distro_codename}-updates\n'
+            'Unattended-Upgrade::Allowed-Origins::=${distro_id}ESMApps:${distro_codename}-apps-security\n'
+            'Unattended-Upgrade::Allowed-Origins::=${distro_id}ESM:${distro_codename}-infra-security\n'
+        )
+
+    @pytest.mark.parametrize('timer_state', ['enabled', 'masked', 'disabled'])
+    def test_reconciles_timer_state(self, policy, timer_state):
+        current_state = timer_state
+        timer_changes = []
+
+        def fake_ssh(host, *command, **kwargs):
+            nonlocal current_state
+            assert host == 'demo-vm.exe.xyz'
+            if command[0] == 'dpkg-query':
+                return CompletedProcess(command, 0, stdout='installed')
+            if command[:4] == ('sudo', '-n', 'sh', '-ec'):
+                config = kwargs['input']
+                assert '#clear Unattended-Upgrade::Allowed-Origins;' in config
+                assert '#clear Unattended-Upgrade::Origins-Pattern;' in config
+                assert 'APT::Periodic::Enable "1";' in config
+                assert 'Unattended-Upgrade::Automatic-Reboot-WithUsers "true";' in config
+                for setting in policy.splitlines():
+                    if setting.startswith('Unattended-Upgrade::Allowed-Origins::='):
+                        origin = setting.partition('=')[2]
+                        assert f'    "{origin}";' in config
+                return CompletedProcess(command, 0)
+            if command[:4] == ('sudo', '-n', 'apt-config', 'dump'):
+                return CompletedProcess(command, 0, stdout=policy)
+            if command[:2] == ('systemctl', 'show'):
+                active = 'active' if current_state == 'enabled' else 'inactive'
+                states = (
+                    'ActiveState=active\nUnitFileState=enabled\n\n'
+                    f'ActiveState={active}\nUnitFileState={current_state}\n'
+                )
+                return CompletedProcess(command, 0, stdout=states)
+            if command[:4] == ('sudo', '-n', 'systemctl', 'unmask'):
+                timer_changes.append('unmask')
+                return CompletedProcess(command, 0)
+            if command[:5] == ('sudo', '-n', 'systemctl', 'enable', '--now'):
+                current_state = 'enabled'
+                timer_changes.append('enable')
+                return CompletedProcess(command, 0)
+            pytest.fail(f'Unexpected remote command: {command}')
+
+        with patch('lexe.provision.ssh', autospec=True, side_effect=fake_ssh):
+            exe_dev = ExeDev()
+            exe_dev.ensure_automatic_updates('demo-vm')
+            exe_dev.ensure_automatic_updates('demo-vm')
+
+        assert current_state == 'enabled'
+        assert timer_changes == ([] if timer_state == 'enabled' else ['unmask', 'enable'])
+
+    def test_reports_timer_that_stays_inactive(self, policy):
+        inactive = (
+            'ActiveState=active\nUnitFileState=enabled\n\n'
+            'ActiveState=inactive\nUnitFileState=enabled\n'
+        )
+        results = [
+            CompletedProcess((), 0, stdout='installed'),
+            CompletedProcess((), 0),
+            CompletedProcess((), 0, stdout=policy),
+            CompletedProcess((), 0, stdout=inactive),
+            CompletedProcess((), 0),
+            CompletedProcess((), 0),
+            CompletedProcess((), 0, stdout=inactive),
+        ]
+        with (
+            patch('lexe.provision.ssh', autospec=True, side_effect=results),
+            pytest.raises(click.ClickException, match="APT timers on 'demo-vm'"),
+        ):
+            ExeDev().ensure_automatic_updates('demo-vm')
+
+    def test_reports_failed_policy_write(self):
+        results = [
+            CompletedProcess((), 0, stdout='installed'),
+            CompletedProcess((), 1, stderr='Permission denied'),
+        ]
+        with (
+            patch('lexe.provision.ssh', autospec=True, side_effect=results),
+            pytest.raises(click.ClickException, match='write APT policy at') as failure,
+        ):
+            ExeDev().ensure_automatic_updates('demo-vm')
+
+        assert 'Permission denied' in str(failure.value)
+        assert WRITE_APT_UPDATE_CONFIG not in str(failure.value)
+
+    def test_writes_policy_only_when_content_changes(self, tmp_path):
+        config_fpath = tmp_path / 'zz-lexe-automatic-updates'
+        config = 'APT::Periodic::Enable "1";\n'
+        command = ('sh', '-ec', WRITE_APT_UPDATE_CONFIG, 'sh', config_fpath)
+
+        sub_run(*command, input=config)
+        assert config_fpath.read_text() == config
+        installed = config_fpath.stat()
+        assert S_IMODE(installed.st_mode) == 0o644
+
+        sub_run(*command, input=config)
+        assert config_fpath.stat().st_ino == installed.st_ino
+
+        config_fpath.write_text('APT::Periodic::Enable "0";\n')
+        sub_run(*command, input=config)
+        assert config_fpath.read_text() == config
+        assert config_fpath.stat().st_ino != installed.st_ino
+        assert list(tmp_path.iterdir()) == [config_fpath]
+
+    @pytest.mark.parametrize(
+        ('overrides', 'message'),
+        [
+            ('APT::Periodic::Enable=0\n', 'APT::Periodic::Enable must be'),
+            (
+                'Unattended-Upgrade::Automatic-Reboot-WithUsers=false\n',
+                'Automatic-Reboot-WithUsers',
+            ),
+            (
+                'Unattended-Upgrade::Origins-Pattern::=origin=other\n',
+                'only the configured Ubuntu origins',
+            ),
+        ],
+    )
+    def test_rejects_overridden_policy(self, policy, overrides, message):
+        results = [
+            CompletedProcess((), 0, stdout='installed'),
+            CompletedProcess((), 0),
+            CompletedProcess((), 0, stdout=policy + overrides),
+        ]
+        with (
+            patch('lexe.provision.ssh', autospec=True, side_effect=results),
+            pytest.raises(click.ClickException, match=message),
+        ):
+            ExeDev().ensure_automatic_updates('demo-vm')
+
+    def test_installs_package_after_apt_lock_clears(self):
+        results = [
+            CompletedProcess((), 1, stdout=''),
+            CompletedProcess((), 100, stderr='Could not get lock /var/lib/apt/lists/lock'),
+            CompletedProcess((), 0),
+            CompletedProcess((), 0),
+        ]
+        with patch('lexe.provision.ssh', autospec=True, side_effect=results) as ssh:
+            ExeDev(wait_interval_seconds=0).ensure_unattended_upgrades_package('demo-vm')
+
+        query, first_update, retry, install = (call.args for call in ssh.call_args_list)
+        assert query[1] == 'dpkg-query'
+        assert first_update == retry
+        assert retry[-1] == 'update'
+        assert 'DPkg::Lock::Timeout=120' in install
+        assert install[-4:] == ('install', '-y', '--no-install-recommends', 'unattended-upgrades')
 
 
 class TestDestroy:
@@ -160,6 +352,24 @@ class TestDestroy:
 
 
 class TestExeDev:
+    @pytest.mark.parametrize('state', ['enabled', 'disabled'])
+    def test_docker_starts_at_boot(self, state):
+        results = [CompletedProcess((), 0, stdout=f'{state}\n'), CompletedProcess((), 0)]
+        with patch('lexe.provision.ssh', autospec=True, side_effect=results) as ssh:
+            ExeDev().ensure_docker_at_boot('demo-vm')
+
+        commands = [call.args[1:] for call in ssh.call_args_list]
+        assert commands[0] == (
+            'systemctl',
+            'show',
+            '--property=UnitFileState',
+            '--value',
+            'docker.service',
+        )
+        assert commands[1:] == (
+            [('sudo', '-n', 'systemctl', 'enable', 'docker.service')] if state == 'disabled' else []
+        )
+
     def test_ensure_vm_creates_missing_vm(self, monkeypatch):
         calls = []
 

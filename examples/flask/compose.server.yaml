@@ -1,5 +1,6 @@
 services:
   web:
+    restart: unless-stopped
     environment:
       APP_TEST_VALUE: "${APP_TEST_VALUE:-}"
     ports:
@@ -14,3 +15,6 @@ services:
       timeout: 3s
       retries: 10
       start_period: 3s
+
+  redis:
+    restart: unless-stopped

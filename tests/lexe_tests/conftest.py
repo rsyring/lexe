@@ -13,11 +13,12 @@ from lexe.procs import sub_run
 
 @pytest.fixture
 def integration_cli_opts(tmp_path) -> Iterator[CLIOpts]:
-    ssh_key_fpath = Path(__file__).resolve().parents[1] / 'ssh-keys' / 'id_lexe_exe_dev_tests'
+    ssh_keys_dpath = Path(__file__).resolve().parents[1] / 'ssh-keys'
+    ssh_key_fpath = ssh_keys_dpath / 'id_lexe_exe_dev_tests'
     if not ssh_key_fpath.is_file():
         pytest.fail(f'Missing dedicated exe.dev test SSH key: {ssh_key_fpath}')
 
-    known_hosts_fpath = Path.home() / '.ssh' / 'known_hosts_lexe_exe_dev_tests'
+    known_hosts_fpath = ssh_keys_dpath / 'known_hosts'
     if (
         not known_hosts_fpath.is_file()
         or sub_run(
@@ -47,7 +48,7 @@ def integration_cli_opts(tmp_path) -> Iterator[CLIOpts]:
         '  IdentityFile ${LEXE_TEST_SSH_KEY}\n'
         '  StrictHostKeyChecking yes\n'
         '  UpdateHostKeys no\n'
-        '  UserKnownHostsFile ~/.ssh/known_hosts_lexe_exe_dev_tests\n',
+        '  UserKnownHostsFile ${LEXE_TEST_KNOWN_HOSTS}\n',
     )
     ssh_command = join((str(Path(ssh_bin).absolute()), '-F', str(config_fpath)))
     wrapper_fpath = tmp_path / 'ssh'
@@ -57,6 +58,7 @@ def integration_cli_opts(tmp_path) -> Iterator[CLIOpts]:
     env = {
         'PATH': f'{tmp_path}:{environ.get("PATH", defpath)}',
         'LEXE_TEST_SSH_KEY': str(ssh_key_fpath),
+        'LEXE_TEST_KNOWN_HOSTS': str(known_hosts_fpath),
     }
     with patch.dict(environ, env):
         yield CLIOpts(no_ssh_host_key_check=True)

@@ -76,8 +76,7 @@ From zero to hero (passing tests that is):
 
 Place the dedicated private key at `tests/ssh-keys/id_lexe_exe_dev_tests` and register
 its public key with the exe.dev test account. The key directory is gitignored.
-Put a trusted `exe.dev` host-key entry in
-`~/.ssh/known_hosts_lexe_exe_dev_tests`, using the
+Put a trusted `exe.dev` host-key entry in `tests/ssh-keys/known_hosts`, using the
 [published exe.dev fingerprints](https://exe.dev/docs/faq/host-key) to verify it.
 The suite uses these files with an isolated OpenSSH config.
 

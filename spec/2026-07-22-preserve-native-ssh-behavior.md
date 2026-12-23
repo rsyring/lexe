@@ -8,6 +8,7 @@ operations it also supplies a temporary SSH config that bypasses the developer's
 OpenSSH config. This can break deployments that rely on a configured agent such as
 1Password.
 
+
 ## Behavior
 
 - By default, direct SSH, `docker pussh`, and Docker over SSH use the caller's
@@ -28,6 +29,7 @@ OpenSSH config. This can break deployments that rely on a configured agent such 
   SSH wrapper to the intended VM and preserve normal config discovery. Pass through
   SSH calls with unrecognized options so their destination keeps its native policy.
 
+
 ## Integration tests
 
 - Put a test-only `ssh` wrapper on the suite's `PATH` to load an isolated config
@@ -44,6 +46,7 @@ OpenSSH config. This can break deployments that rely on a configured agent such 
   and clean up only VMs created by the current run. Exercise Lexe's host-key opt-out
   on those VMs.
 
+
 ## Validation
 
 - Check that native mode adds no SSH options or wrapper. Verify that explicit
@@ -55,7 +58,6 @@ OpenSSH config. This can break deployments that rely on a configured agent such 
 - On a fresh example VM, manually check native deploy and status using OpenSSH's
   configured `IdentityAgent`, such as 1Password, with `SSH_AUTH_SOCK` unset and no
   Lexe SSH flags.
-
 - **Offline:** All 60 unit tests passed. The installed Docker CLI and `docker pussh`
   0.4.2 both ran the wrapper and received the explicit SSH options.
 - **Live:** Both example integration tests passed and removed the VMs they created.

@@ -5,6 +5,7 @@ Scope: `src/lexe/*`, `tests/lexe_tests/*`, `examples/{hello,flask}`.
 Loaded conditional instructions: `agent-specs`, `mise-uv`, `python-cli`,
 `python-general`, `python-cli-click-logging-integration`.
 
+
 ## Summary
 
 The implementation covers the "initial deploy phase" described in
@@ -18,7 +19,9 @@ explicitly pulls in, test style violations against `python-general`, an
 overly-broad exception wrap in `procs.sub_run`, and a handful of small
 CLI/config inconsistencies.
 
+
 ## Agent Instruction Violations
+
 
 ### Tests use `monkeypatch` instead of `unittest.mock`
 
@@ -27,6 +30,7 @@ fixture". `monkeypatch` is used throughout `test_cli.py`, `test_deploy.py`,
 `test_provision.py` (with `monkeypatch.setattr` on `lexe.deploy.sub_run`,
 `lexe.provision.ssh`, etc.). These should be converted to
 `unittest.mock.patch` / `patch.object`.
+
 
 ### CLI logging not wired per `python-cli-click-logging-integration`
 
@@ -40,6 +44,7 @@ a declared dependency.
 
 This is the single largest gap from the parent spec's stated
 observability decision.
+
 
 ### `procs.sub_run` broad `except Exception`
 
@@ -55,6 +60,7 @@ except Exception as e:
 ```
 
 Two problems:
+
 1. It swallows unrelated exceptions (e.g. `FileNotFoundError` when the
    executable is missing) and re-raises a misleading `CalledProcessError`,
    losing the original type for callers.
@@ -66,7 +72,9 @@ Two problems:
 Recommend removing the catch entirely and letting the original exception
 surface.
 
+
 ## Code Issues
+
 
 ### `cli.destroy` inconsistent with `provision` / `deploy`
 
@@ -79,6 +87,7 @@ directory, but `provision`/`deploy` will, because
 `find_lexe_fpath('lexe.yaml')` short-circuits on the `.yaml` suffix and
 returns the path unresolved.
 
+
 ### `find_lexe_fpath` accepts non-existent yaml paths
 
 When `start_at.suffix == '.yaml'`, the function returns the path without
@@ -86,11 +95,13 @@ checking `.exists()`. The "missing config" error then surfaces deep inside
 `yaml.safe_load`. Minor, but inconsistent with the explicit error raised
 for the directory-search branch.
 
+
 ### `find_upwards` never checks filesystem root
 
 `while d != root` skips the root itself. If `lexe.yaml` existed at `/`
 (unlikely but valid), it would be missed. Trivial edge case; flagging for
 completeness.
+
 
 ### `--config-fpath` vs. app-root argument
 
@@ -98,12 +109,14 @@ Parent spec has a TODO: take the app root, not the config file. Worth
 aligning with that TODO before more commands land, since `app_dpath` is
 already the operative value inside each command.
 
+
 ### User-facing error path for subprocess failures
 
 `procs.CalledProcessError` is not a `click.ClickException`, so a failed
 `docker build` etc. will surface as a traceback to the end user rather
 than a clean "Error: ..." line. Provision/deploy do wrap some conditions
 in `ClickException`, but not subprocess failures.
+
 
 ## Spec vs. Code Source-of-Truth Drift
 
@@ -117,6 +130,7 @@ Both the parent spec and deploy spec contain command-level detail (e.g.
 for now; noting it so future spec edits can trim implementation text once
 the code covers those paths.
 
+
 ## Observations (not issues)
 
 - Dataclasses, pathlib usage, class-based tests, `ensure_*` idempotency
@@ -128,6 +142,7 @@ the code covers those paths.
   port (`5678:5678`) and `examples/flask` uses `8000:8000` with
   `public-service: web`; both match the "exe.dev HTTP proxy maps the
   service port" direction noted as an open item in the parent spec.
+
 
 ## Recommended Next Actions (in priority order)
 

@@ -38,4 +38,3 @@ jobs:
       - uses: level12/coppy/gh-actions/nox-run@main
         with:
           nox-session: pytest
-

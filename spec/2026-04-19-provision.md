@@ -1,5 +1,6 @@
 # Spec for `lexe provision` / `lexe destroy`
 
+
 ## Checklist
 
 - [x] Add `lexe.provision.Provision` as the provision command entry point
@@ -17,9 +18,11 @@
 - [x] Define the idempotent post-create Docker prep required for unregistry
 - [ ] Define how existing Ubuntu 24.04 setup/hardening scripts plug into provision
 
+
 ## References
 
 - Parent spec: `spec/2026-04-18-create-lexe.md`
+
 
 ## Current Scope
 
@@ -31,22 +34,31 @@ For now, the implemented config surface is intentionally narrow and only covers:
 - `vm-host-name`
 - `public-service`
 
+
 ## Decisions Captured
 
 - `vm-host-name` is the single VM identity used by both `provision` and `destroy`.
-- `provision` is idempotent for an existing VM and continues to verify SSH reachability and Docker.
-- `provision` must idempotently ensure Docker is using the containerd image store before deploy can rely on unregistry.
-- The first direct VM SSH from `provision` accepts the host key into the user's normal SSH known-hosts file.
-- `destroy` is idempotent: if the VM is already absent, it reports that state and exits successfully.
+- `provision` is idempotent for an existing VM and continues to verify SSH reachability
+  and Docker.
+- `provision` must idempotently ensure Docker is using the containerd image store before
+  deploy can rely on unregistry.
+- The first direct VM SSH from `provision` accepts the host key into the user's normal SSH
+  known-hosts file.
+- `destroy` is idempotent: if the VM is already absent, it reports that state and exits
+  successfully.
 - `public-service` only affects `provision`; `destroy` simply removes the whole VM.
-- Provision currently relies on the underlying tooling to surface missing local command failures directly.
+- Provision currently relies on the underlying tooling to surface missing local command
+  failures directly.
 - Ubuntu 24.04 host setup/hardening scripts are still deferred.
+
 
 ## Validation Notes
 
-- Confirmed the exe.dev help surface needed for provision and destroy, including VM deletion.
-- Verified the real `examples/hello` lifecycle end-to-end: destroy existing VM, confirm absence,
-  provision again, confirm presence, then destroy again.
-- Confirmed Docker's documented requirement to enable the containerd image store for upgraded daemons and unregistry's
-  expectation that Docker use that shared image store.
-- Confirmed the hello integration flow now relies on `provision` to establish the first trusted direct SSH connection to the VM before deploy.
+- Confirmed the exe.dev help surface needed for provision and destroy, including VM
+  deletion.
+- Verified the real `examples/hello` lifecycle end-to-end: destroy existing VM, confirm
+  absence, provision again, confirm presence, then destroy again.
+- Confirmed Docker's documented requirement to enable the containerd image store for
+  upgraded daemons and unregistry's expectation that Docker use that shared image store.
+- Confirmed the hello integration flow now relies on `provision` to establish the first
+  trusted direct SSH connection to the VM before deploy.

@@ -1,29 +1,37 @@
 # System Changes / Agent Permissions
 
-IMPORTANT: the files you edit should only be in this local repo, NEVER anywhere else on the system.
+IMPORTANT: the files you edit should only be in this local repo, NEVER anywhere else on
+the system.
 
-You, the agent, should NEVER run commands on the system that would make permanent changes.  We
-ALWAYS put our action plan into code or IAC before applying to the system.
+You, the agent, should NEVER run commands on the system that would make permanent changes.
+We ALWAYS put our action plan into code or IAC before applying to the system.
 
 You are ONLY ALLOWED to run READ-ONLY cli commands.
 
 If you are ever confused about what you have permission to do, stop and ask.
 
+
 ## Exceptions
 
 1. You ARE PERMITTED to run `uv add` commands in response to user instructions.
 
+
 ## `ssh exe.dev` safety
 
-You are granted limited permissions to use `ssh exe.dev` which is working against a live paid service running real apps.
+You are granted limited permissions to use `ssh exe.dev` which is working against a live
+paid service running real apps.
 
-You may ONLY run destructive commands against exe.dev when it is for one of our apps in the `./examples` folder.
+You may ONLY run destructive commands against exe.dev when it is for one of our apps in
+the `./examples` folder.
+
 
 ## exe.dev integration test SSH key
 
-For integration tests against exe.dev VMs, use the dedicated key at `~/.ssh/id_lexe_exe_dev_tests`.
+For integration tests against exe.dev VMs, use the dedicated key at
+`~/.ssh/id_lexe_exe_dev_tests`.
 
-`*.exe.xyz` SSH connections used by tests should prefer that key with `IdentitiesOnly yes` and `IdentityAgent none` so tests do not depend on a 1Password-managed key.
+`*.exe.xyz` SSH connections used by tests should prefer that key with `IdentitiesOnly yes`
+and `IdentityAgent none` so tests do not depend on a 1Password-managed key.
 
 
 ## Conditional Instructions Index
@@ -40,6 +48,6 @@ For integration tests against exe.dev VMs, use the dedicated key at `~/.ssh/id_l
 5. WHEN you load a document from the index, notify the user.
 
 
-# File paths prefer dashes
+## File paths prefer dashes
 
 Prefer dashes (`-`) in file paths and names instead of underscores.

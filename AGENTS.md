@@ -51,3 +51,9 @@ and `IdentityAgent none` so tests do not depend on a 1Password-managed key.
 ## File paths prefer dashes
 
 Prefer dashes (`-`) in file paths and names instead of underscores.
+
+
+## Local projects
+
+If I reference a project by name, or just "projects", and it's otherwise ambiguous what I
+mean, I probably mean ~/projects or something in it.

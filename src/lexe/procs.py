@@ -32,7 +32,7 @@ class CalledProcessError(subprocess.CalledProcessError):
 def sub_run(
     *args,
     capture=False,
-    returns: None | Iterable[int] = None,
+    returns: Iterable[int] | None = None,
     **kwargs,
 ) -> CompletedProcess:
     kwargs.setdefault('check', not bool(returns))
@@ -224,7 +224,11 @@ def is_exe_dev_ssh_destination(arg: object) -> bool:
 
 
 def ssh(
-    destination: str, *command: str | Path, opts: CLIOpts | None = None, tty: bool = False, **kwargs
+    destination: str,
+    *command: str | Path,
+    opts: CLIOpts | None = None,
+    tty: bool = False,
+    **kwargs,
 ):
     args: tuple[str | Path, ...] = (destination,)
     if command:

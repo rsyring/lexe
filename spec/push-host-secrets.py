@@ -8,7 +8,6 @@ import json
 
 import click
 from furl import furl
-
 from kilo.libs import sub_run
 
 

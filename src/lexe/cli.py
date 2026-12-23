@@ -7,6 +7,7 @@ from lexe.deploy import Deploy
 from lexe.exc import ConfigError
 from lexe.provision import Destroy, Provision
 from lexe.remote import Exec
+from lexe.run import Run
 from lexe.status import Status
 
 
@@ -75,6 +76,33 @@ def deploy(config_opts: ConfigOpts, allow_dirty: bool, restart_all: bool) -> Non
 @pass_config_opts
 def status(config_opts: ConfigOpts) -> None:
     Status(config_opts).run()
+
+
+@main.command(context_settings={'allow_interspersed_args': False})
+@click.option('--service', help='Compose service. Defaults to run.service or web.')
+@click.option(
+    '--entrypoint',
+    help='Override the service entrypoint. Pass an empty string to clear it.',
+)
+@click.option('-T', '--no-tty', is_flag=True, help='Disable pseudo-terminal allocation.')
+@click.argument('command', nargs=-1, type=click.UNPROCESSED, required=True)
+@pass_config_opts
+def run(
+    config_opts: ConfigOpts,
+    service: str | None,
+    entrypoint: str | None,
+    no_tty: bool,
+    command: tuple[str, ...],
+) -> None:
+    """Run a command in a new container on the VM."""
+    exit_code = Run(
+        config_opts,
+        command,
+        service=service,
+        entrypoint=entrypoint,
+        no_tty=no_tty,
+    ).run()
+    click.get_current_context().exit(exit_code)
 
 
 @main.command('exec', context_settings={'ignore_unknown_options': True})

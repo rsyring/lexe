@@ -1,9 +1,15 @@
 from functools import partial
 from hashlib import blake2s
 import json
+from os import close, read, write
 from pathlib import Path
+from pty import openpty
+from select import select
 from shutil import copytree
 from socket import gethostname
+from subprocess import Popen
+from sys import executable
+from time import monotonic
 from urllib.request import urlopen
 
 from click.testing import CliRunner
@@ -13,7 +19,9 @@ import yaml
 from lexe.cli import main
 from lexe.config import ConfigOpts, LexeConfig
 from lexe.deploy import Deploy
+from lexe.procs import sub_run
 from lexe.provision import APT_UPDATE_CONFIG, Destroy, ExeDev, Provision
+from lexe.run import Run
 
 
 REPO_DPATH = Path(__file__).resolve().parents[2]
@@ -231,6 +239,18 @@ class TestFlask:
             < response.index('app.py startup')
             < response.index('post-start')
         )
+        assert (
+            Run(
+                provisioned_app,
+                ('sh', '-ec', 'test "$APP_TEST_VALUE" = flask-example-value; exit 7'),
+                entrypoint='',
+                no_tty=True,
+            ).run()
+            == 7
+        )
+        assert (
+            Run(provisioned_app, ('redis-cli', '-h', 'redis', 'ping'), service='redis').run() == 0
+        )
 
         status = run_cli(integration_config_fpath, 'status')
         assert 'VM reachable: yes' in status
@@ -243,6 +263,58 @@ class TestCompose:
     @pytest.fixture
     def app_dpath(self, tmp_path):
         return copytree(COMPOSE_APP_DPATH, tmp_path, dirs_exist_ok=True)
+
+    def check_interactive_task(self, config_fpath, exe_dev, vm_name):
+        command = (
+            'trap "exit 130" INT; test -t 0; test -t 1; '
+            'printf "task ready\\n"; '
+            'while read -r line; do printf "read:%s\\n" "$line"; done'
+        )
+        master, slave = openpty()
+        try:
+            with Popen(
+                (
+                    executable,
+                    '-B',
+                    '-c',
+                    'from lexe.cli import main; main()',
+                    '--config-fpath',
+                    config_fpath,
+                    '--no-ssh-host-key-check',
+                    'run',
+                    '--',
+                    'sh',
+                    '-ec',
+                    command,
+                ),
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+            ) as process:
+                try:
+                    output = b''
+                    for expected, reply in ((b'task ready', b'ping\n'), (b'read:ping', b'\x03')):
+                        deadline = monotonic() + 15
+                        while expected not in output:
+                            timeout = max(0, deadline - monotonic())
+                            assert select([master], [], [], timeout)[0], output
+                            output += read(master, 4096)
+                        if expected == b'task ready':
+                            services = ('compose-example-web-1', 'compose-example-orphan-1')
+                            exe_dev.host_ssh(vm_name, 'docker', 'stop', *services)
+                            try:
+                                status = run_cli(config_fpath, 'status')
+                                assert 'Compose project running: no' in status
+                            finally:
+                                exe_dev.host_ssh(vm_name, 'docker', 'start', *services)
+                        write(master, reply)
+                    assert process.wait(timeout=10) == 130, output
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+        finally:
+            close(slave)
+            close(master)
 
     def test_deploy_and_redeploy(self, provisioned_app, integration_config_fpath):
         config = provisioned_app.config
@@ -257,7 +329,7 @@ class TestCompose:
             APP_TEST_EMPTY='${APP_TEST_EMPTY?required}',
             APP_TEST_LITERAL='${APP_TEST_LITERAL:?required}',
         )
-        compose_model['services']['orphan'] = {'image': web['image'], 'restart': 'no'}
+        compose_model['services']['orphan'] = {'image': 'redis:7-alpine', 'restart': 'no'}
         compose_fpath.write_text(yaml.safe_dump(compose_model))
 
         env_fpath = config.project.path / 'env-config.yaml'
@@ -285,6 +357,79 @@ class TestCompose:
             '-ec',
             'echo preserved > /data/marker; echo preserved > /files/marker',
         )
+
+        redis_image = exe_dev.host_ssh(
+            vm_name,
+            'docker',
+            'inspect',
+            '--format',
+            '{{.Image}}',
+            'compose-example-orphan-1',
+            capture=True,
+        ).stdout.strip()
+        exe_dev.host_ssh(vm_name, 'docker', 'image', 'tag', redis_image, web['image'])
+        payload = b'one-off stdin\0with a trailing newline\n'
+        network = 'compose-example_default'
+        try:
+            compose_model['networks'] = {
+                'default': {'driver_opts': {'com.docker.network.driver.mtu': '1400'}},
+            }
+            compose_fpath.write_text(yaml.safe_dump(compose_model))
+            result = sub_run(
+                executable,
+                '-B',
+                '-c',
+                'from lexe.cli import main; main()',
+                '--config-fpath',
+                integration_config_fpath,
+                '--no-ssh-host-key-check',
+                'run',
+                '--no-tty',
+                '--',
+                'sh',
+                '-ec',
+                'command -v nginx >/dev/null; test "$APP_TEST_LITERAL" = "$1"; '
+                'test "$(cat /data/marker)-$(cat /files/marker)" = preserved-preserved; '
+                'cat; exit 7',
+                'sh',
+                literal,
+                capture=True,
+                check=False,
+                text=False,
+                input=payload,
+            )
+            assert result.returncode == 7, result.stderr
+            assert result.stdout == payload
+        finally:
+            del compose_model['networks']
+            compose_fpath.write_text(yaml.safe_dump(compose_model))
+            exe_dev.host_ssh(vm_name, 'docker', 'image', 'tag', info['Image'], web['image'])
+
+        network_id = exe_dev.host_ssh(
+            vm_name,
+            'docker',
+            'network',
+            'inspect',
+            '--format',
+            '{{.Id}}',
+            network,
+            capture=True,
+        ).stdout.strip()
+        assert network_id == info['NetworkSettings']['Networks'][network]['NetworkID']
+
+        self.check_interactive_task(integration_config_fpath, exe_dev, vm_name)
+        one_offs = exe_dev.host_ssh(
+            vm_name,
+            'docker',
+            'ps',
+            '-aq',
+            '--filter',
+            'label=com.docker.compose.project=compose-example',
+            '--filter',
+            'label=com.docker.compose.oneoff=True',
+            capture=True,
+        )
+        assert not one_offs.stdout.strip()
 
         run_cli(integration_config_fpath, 'deploy')
         assert (

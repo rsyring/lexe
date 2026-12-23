@@ -101,6 +101,8 @@ class Status:
                     '--all',
                     '--filter',
                     f'label=com.docker.compose.project={self.app_name}',
+                    '--filter',
+                    'label=com.docker.compose.oneoff=False',
                     '--format',
                     '{{.State}}\t{{.Label "com.docker.compose.service"}}\t{{.Status}}',
                     capture=True,

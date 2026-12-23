@@ -146,12 +146,19 @@ class DeploymentConfig(LexeBaseModel):
         return value
 
 
+class RunConfig(LexeBaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    service: str | None = Field(default=None, pattern=r'^[a-zA-Z0-9_.-]+$')
+
+
 class LexeConfig(LexeBaseModel):
     project: ProjectConfig
     public: PublicConfig | None = None
     services: dict[str, ServiceConfig]
     hooks: DeployHooksConfig = Field(default_factory=DeployHooksConfig)
     deploy: DeploymentConfig = Field(default_factory=DeploymentConfig)
+    run: RunConfig = Field(default_factory=RunConfig)
 
     @model_validator(mode='before')
     @classmethod

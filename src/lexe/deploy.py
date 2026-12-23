@@ -58,6 +58,10 @@ class Deploy:
         return self.config.project.deploy_mode == 'compose'
 
     @property
+    def strict_compose_environment(self) -> bool:
+        return self.compose_only or bool(self.config.deploy.env_config)
+
+    @property
     def wait_timeout(self) -> int:
         return self.wait_timeout_seconds or self.config.deploy.wait_timeout
 
@@ -79,7 +83,7 @@ class Deploy:
 
     def compose_environment(self, docker_host: str, docker_env: dict[str, str]) -> dict[str, str]:
         deployment_env = resolve_environment(self.config)
-        if self.compose_only or self.config.deploy.env_config:
+        if self.strict_compose_environment:
             deployment_env.update(
                 COMPOSE_DISABLE_ENV_FILE='1',
                 COMPOSE_ENV_FILES='',
@@ -179,35 +183,12 @@ class Deploy:
         manifest: str | None = None,
         service_names: tuple[str, ...] = (),
     ) -> dict:
-        path_options = ('--no-path-resolution',) if manifest is not None else ()
-        result = self.run_compose(
-            'config',
-            *path_options,
-            '--format',
-            'json',
-            *service_names,
-            env=env,
+        services = self.read_compose_model(
+            env,
             manifest=manifest,
-        )
-        try:
-            model = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            raise click.ClickException('Could not read the validated Compose model.') from None
-        services = model.get('services') if isinstance(model, dict) else None
-        if not isinstance(services, dict):
-            raise click.ClickException('Could not read the validated Compose services.')
-        if unselected := sorted(set(service_names) - services.keys()):
-            names = ', '.join(unselected)
-            raise click.ClickException(f'Compose did not resolve requested services: {names}.')
-        if (self.compose_only or self.config.deploy.env_config) and any(
-            value is None
-            for service in services.values()
-            for value in service.get('environment', {}).values()
-        ):
-            raise click.ClickException(
-                'Compose has unset pass-through environment variables. '
-                'Set them in env-config or provide defaults in the manifest.',
-            )
+            service_names=service_names,
+            resolve_paths=manifest is None,
+        )['services']
         missing = sorted(
             name
             for name, service in services.items()
@@ -222,6 +203,48 @@ class Deploy:
                 'A deploy.restart_policy block overrides restart and must specify condition.',
             )
         return services
+
+    def read_compose_model(
+        self,
+        env: dict[str, str],
+        *,
+        manifest: str | None = None,
+        service_names: tuple[str, ...] = (),
+        resolve_paths: bool = True,
+        literal_values: bool = False,
+    ) -> dict:
+        path_options = () if resolve_paths else ('--no-path-resolution',)
+        result = self.run_compose(
+            'config',
+            *path_options,
+            '--format',
+            'json',
+            *service_names,
+            env=env,
+            manifest=manifest,
+        )
+        try:
+            # Compose escapes literal dollars when printing a re-importable model.
+            stdout = result.stdout.replace('$$', '$') if literal_values else result.stdout
+            model = json.loads(stdout)
+        except json.JSONDecodeError:
+            raise click.ClickException('Could not read the validated Compose model.') from None
+        services = model.get('services') if isinstance(model, dict) else None
+        if not isinstance(services, dict):
+            raise click.ClickException('Could not read the validated Compose services.')
+        if unselected := sorted(set(service_names) - services.keys()):
+            names = ', '.join(unselected)
+            raise click.ClickException(f'Compose did not resolve requested services: {names}.')
+        if self.strict_compose_environment and any(
+            value is None
+            for service in services.values()
+            for value in service.get('environment', {}).values()
+        ):
+            raise click.ClickException(
+                'Compose has unset pass-through environment variables. '
+                'Set them in env-config or provide defaults in the manifest.',
+            )
+        return model
 
     def compose_restart_policy(self, service: dict) -> tuple[str, int] | None:
         deployment_policy = (service.get('deploy') or {}).get('restart_policy')
@@ -352,8 +375,7 @@ class Deploy:
         check: bool = True,
     ) -> CompletedProcess[str]:
         command = ('docker', *self.compose_args(), *args)
-        private_deploy = self.compose_only or bool(self.config.deploy.env_config)
-        private_output = private_deploy or args[0] == 'config'
+        private_output = self.strict_compose_environment or args[0] == 'config'
         stdin = {'input': manifest, 'encoding': 'utf-8'} if manifest is not None else {}
         if private_output and manifest is None:
             stdin['stdin'] = DEVNULL
@@ -370,10 +392,10 @@ class Deploy:
             if not private_output:
                 raise
             raise click.ClickException(f'Could not run Compose {args[0]}.') from None
-        if args[0] == 'config' and (private_deploy or result.returncode):
+        if args[0] == 'config' and (self.strict_compose_environment or result.returncode):
             stderr = result.stderr or ''
             variables = set(REQUIRED_COMPOSE_VAR.findall(stderr))
-            if private_deploy:
+            if self.strict_compose_environment:
                 variables.update(UNSET_COMPOSE_VAR.findall(stderr))
             if variables:
                 names = ', '.join(sorted(variables))
@@ -382,7 +404,7 @@ class Deploy:
             message = f'Compose {args[0]} failed (exit {result.returncode}).'
             if args[0] != 'config':
                 message += ' Run lexe status to see service state.'
-            elif not private_deploy:
+            elif not self.strict_compose_environment:
                 message += (
                     ' From the project directory, set LEXE_IMAGE to your image tag and run '
                     'docker compose -f compose.yaml -f compose.server.yaml config --quiet.'
@@ -426,9 +448,15 @@ class Deploy:
             release_tag += '-dirty'
         return f'{self.app_name}:{release_tag}'
 
+    @property
+    def compose_project_directory(self) -> str:
+        if self.compose_only:
+            return f'/srv/lexe/{self.app_name}'
+        return str(self.app_dpath.absolute())
+
     def compose_args(self) -> tuple[str, ...]:
         if self.compose_only:
-            return ('compose', '--project-directory', f'/srv/lexe/{self.app_name}', '-f', '-')
+            return ('compose', '--project-directory', self.compose_project_directory, '-f', '-')
         return ('compose', '-f', 'compose.yaml', '-f', 'compose.server.yaml')
 
     def deploy_service_names(self) -> tuple[str, ...]:

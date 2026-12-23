@@ -33,6 +33,7 @@ def sub_run(
     *args,
     capture=False,
     returns: Iterable[int] | None = None,
+    log_command: bool = True,
     **kwargs,
 ) -> CompletedProcess:
     kwargs.setdefault('check', not bool(returns))
@@ -45,7 +46,8 @@ def sub_run(
         kwargs.setdefault('text', True)
 
     try:
-        log.debug(f'Running: {" ".join(str(a) for a in args)}')
+        if log_command:
+            log.debug(f'Running: {" ".join(str(a) for a in args)}')
         result = subprocess.run(args, **kwargs)
         if returns and result.returncode not in returns:
             raise subprocess.CalledProcessError(result.returncode, args[0])

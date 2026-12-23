@@ -53,6 +53,7 @@ class TestStatus:
         assert ssh.call_args.args[1:] == ('demo-vm', 'true')
         assert docker.call_args.args[:3] == ('docker', 'container', 'ls')
         assert 'label=com.docker.compose.project=demo' in docker.call_args.args
+        assert 'label=com.docker.compose.oneoff=False' in docker.call_args.args
         assert docker.call_args.kwargs['env']['DOCKER_HOST'] == 'ssh://demo-vm.exe.xyz'
         assert capsys.readouterr().out == (
             'App: demo\n'

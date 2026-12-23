@@ -71,6 +71,31 @@ controls such as `PATH`, `DOCKER_HOST`, and `SSH_AUTH_SOCK` out of deployment pr
 The [Flask example](examples/flask/lexe.yaml) uses the same setting in build mode.
 
 
+## Running one-off commands
+
+Use `lexe run` from the deployment checkout to start a temporary container on the
+VM with the selected service's deployed image. Both deploy modes support it.
+
+```sh
+lexe run -- python manage.py migrate
+lexe run --service worker -- python -m jobs.reconcile --dry-run
+lexe run --entrypoint '' -- sh
+lexe run --no-tty -- python manage.py dumpdata > backup.json
+```
+
+`--service` overrides `run.service` in `lexe.yaml`. The default is `web`.
+For projects without `web`, choose a service explicitly or set `run.service`.
+Run `lexe exec` for commands on the VM host.
+
+The command uses the deployed service's image, named volumes, and networks. Use the
+same Compose files and environment as the deployment. Changes to shared mounts and
+databases persist. The command runs attached, passes through its exit code, and
+removes the temporary container when it exits. Use `--no-tty` for separate stdout and
+stderr streams. Use `--entrypoint PATH` to replace the service entrypoint or
+`--entrypoint ''` to run the command directly. When SSH disconnects, check the
+container named in the diagnostic before retrying the command.
+
+
 ## Dev
 
 

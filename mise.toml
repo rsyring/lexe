@@ -1,11 +1,11 @@
 [env]
 # Will use a centralized venv if `~/.cache/uv-venvs` exists.  `.venv` otherwise.
-UV_PROJECT_ENVIRONMENT = "{{ exec(command='tasks/mise-uv-init.py proj-env', cache_key='proj-env', cache_duration='1h') | trim }}"
-_.python.venv.path = '{{ env.UV_PROJECT_ENVIRONMENT }}'
+# UV_PROJECT_ENVIRONMENT = "{{ exec(command='tasks/mise-uv-init.py proj-env', cache_key='proj-env', cache_duration='1h') | trim }}"
+# _.python.venv.path = '{{ env.UV_PROJECT_ENVIRONMENT }}'
 
 
 [tools]
-python = "{{ exec(command='tasks/mise-uv-init.py py-ver', cache_key='py-ver', cache_duration='1h') | trim }}"
+# python = "{{ exec(command='tasks/mise-uv-init.py py-ver', cache_key='py-ver', cache_duration='1h') | trim }}"
 
 
 [task_config]

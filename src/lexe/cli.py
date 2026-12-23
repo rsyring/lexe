@@ -19,28 +19,29 @@ pass_config_opts = click.make_pass_decorator(ConfigOpts)
     default=Path('lexe.yaml'),
     show_envvar=True,
 )
-@click.option('-i', '--ssh-key', type=click.Path(path_type=Path, dir_okay=False, exists=True))
-@click.option('--ssh-host-key-check/--no-ssh-host-key-check', default=True)
-@click.option('--ssh-known-hosts-manage/--no-ssh-known-hosts-manage', default=True)
+@click.option(
+    '-i',
+    '--ssh-key',
+    type=click.Path(path_type=Path, dir_okay=False, exists=True),
+    help='Add an identity file for exe.dev SSH connections and disable agent authentication.',
+)
+@click.option(
+    '--no-ssh-host-key-check',
+    is_flag=True,
+    help='Skip strict SSH host-key checking for the VM. Defaults to OpenSSH policy.',
+)
 @click.pass_context
 def main(
     ctx: click.Context,
     config_fpath: Path,
     ssh_key: Path | None,
-    ssh_host_key_check: bool,
-    ssh_known_hosts_manage: bool,
+    no_ssh_host_key_check: bool,
 ) -> None:
-    if not ssh_host_key_check and ssh_known_hosts_manage:
-        raise click.ClickException(
-            '--ssh-known-hosts-manage requires --ssh-host-key-check',
-        )
-
     ctx.obj = ConfigOpts(
         config=LexeConfig.find_lexe(config_fpath),
         opts=CLIOpts(
             ssh_ident_fpath=ssh_key,
-            ssh_host_key_check=ssh_host_key_check,
-            ssh_known_hosts_manage=ssh_known_hosts_manage,
+            no_ssh_host_key_check=no_ssh_host_key_check,
         ),
     )
 

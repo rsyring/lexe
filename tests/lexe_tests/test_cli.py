@@ -1,6 +1,8 @@
+from pathlib import Path
 from unittest.mock import patch
 
 from click.testing import CliRunner
+import pytest
 
 import lexe.cli
 from lexe.cli import main
@@ -110,23 +112,48 @@ class TestStatus:
         assert seen['config_opts'].config.project.vm_host == 'demo-vm'
         assert seen['config_opts'].config.project.path == tmp_path
 
-    def test_invalid_known_hosts_combo(self, tmp_path):
+    @pytest.mark.parametrize(
+        'old_flag',
+        ['--ssh-host-key-check', '--ssh-known-hosts-manage', '--no-ssh-known-hosts-manage'],
+    )
+    def test_rejects_removed_ssh_flags(self, old_flag):
+        result = CliRunner().invoke(main, [old_flag, 'status'])
+
+        assert result.exit_code == 2
+        assert 'No such option' in result.output
+        assert old_flag in result.output
+
+    def test_ssh_overrides_are_explicit(self, tmp_path):
         config_fpath = tmp_path / 'lexe.yaml'
         config_fpath.write_text('project:\n  name: demo\n  vm-host: demo-vm\nservices:\n  web:\n')
+        key_fpath = tmp_path / 'test-key'
+        key_fpath.touch()
+        relative_key_fpath = key_fpath.relative_to(Path.cwd(), walk_up=True)
+        runner = CliRunner(env={'LEXE_SSH_KEY': None, 'LEXE_NO_SSH_HOST_KEY_CHECK': None})
 
-        result = CliRunner().invoke(
-            main,
-            [
-                '--config-fpath',
-                str(config_fpath),
-                '--no-ssh-host-key-check',
-                '--ssh-known-hosts-manage',
-                'status',
-            ],
-        )
+        with patch.object(lexe.cli, 'Status') as status:
+            result = runner.invoke(main, ['--config-fpath', str(config_fpath), 'status'])
+            assert result.exit_code == 0
+            defaults = status.call_args.args[0].opts
+            assert defaults.ssh_ident_fpath is None
+            assert not defaults.no_ssh_host_key_check
 
-        assert result.exit_code != 0
-        assert '--ssh-known-hosts-manage requires --ssh-host-key-check' in result.output
+            result = runner.invoke(
+                main,
+                [
+                    '--config-fpath',
+                    str(config_fpath),
+                    '--ssh-key',
+                    str(relative_key_fpath),
+                    '--no-ssh-host-key-check',
+                    'status',
+                ],
+            )
+            assert result.exit_code == 0
+            opts = status.call_args.args[0].opts
+            assert opts.ssh_ident_fpath.resolve() == key_fpath
+            assert opts.ssh_ident_fpath.is_absolute()
+            assert opts.no_ssh_host_key_check
 
 
 class TestExec:

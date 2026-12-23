@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
@@ -6,7 +7,7 @@ from lexe.config import CLIOpts, ConfigOpts, LexeConfig
 from lexe.status import Status
 
 
-def make_config_opts(tmp_path, *, healthcheck_url=None):
+def make_config_opts(tmp_path, *, healthcheck_url=None, opts: CLIOpts | None = None):
     config_data = {
         'project': {'path': tmp_path, 'name': 'demo', 'vm-host': 'demo-vm'},
         'services': {'web': {}},
@@ -14,7 +15,7 @@ def make_config_opts(tmp_path, *, healthcheck_url=None):
     if healthcheck_url:
         config_data['public'] = {'healthcheck-url': healthcheck_url}
 
-    return ConfigOpts(config=LexeConfig.model_validate(config_data), opts=CLIOpts())
+    return ConfigOpts(config=LexeConfig.model_validate(config_data), opts=opts or CLIOpts())
 
 
 class FakeExeDev:
@@ -31,20 +32,26 @@ class TestStatus:
     def test_run(self, tmp_path, capsys):
         (tmp_path / 'lexe-logs.md').write_text('old\nlatest entry\n')
         exe_dev = FakeExeDev(returncode=0)
-        config_opts = make_config_opts(tmp_path, healthcheck_url='https://demo.exe.xyz/health')
+        config_opts = make_config_opts(
+            tmp_path,
+            healthcheck_url='https://demo.exe.xyz/health',
+            opts=CLIOpts(no_ssh_host_key_check=True),
+        )
+
+        def compose_status(*args, env, **kwargs):
+            assert args[:2] == ('docker', 'compose')
+            assert env['DOCKER_HOST'] == 'ssh://demo-vm.exe.xyz'
+            wrapper_dpath = Path(env['PATH'].split(':', 1)[0])
+            assert (wrapper_dpath / 'ssh').is_file()
+            return CompletedProcess(
+                args,
+                0,
+                stdout='NAME SERVICE STATUS\ndemo-web-1 web running(healthy)\n',
+                stderr='',
+            )
 
         with (
-            patch('lexe.status.docker_host_url', return_value=nullcontext('ssh://demo-vm.exe.xyz')),
-            patch('lexe.status.docker_client_env', return_value=nullcontext({})),
-            patch(
-                'lexe.status.sub_run',
-                return_value=CompletedProcess(
-                    ('docker',),
-                    0,
-                    stdout='NAME SERVICE STATUS\ndemo-web-1 web running(healthy)\n',
-                    stderr='',
-                ),
-            ),
+            patch('lexe.status.sub_run', side_effect=compose_status),
             patch('lexe.status.urlopen') as mock_urlopen,
         ):
             mock_urlopen.return_value.getcode.return_value = 200

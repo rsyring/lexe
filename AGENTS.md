@@ -28,7 +28,7 @@ the `./examples` folder.
 ## exe.dev integration test SSH key
 
 For integration tests against exe.dev VMs, use the dedicated key at
-`~/.ssh/id_lexe_exe_dev_tests`.
+`tests/ssh-keys/id_lexe_exe_dev_tests` in this repo. The directory is gitignored.
 
 `*.exe.xyz` SSH connections used by tests should prefer that key with `IdentitiesOnly yes`
 and `IdentityAgent none` so tests do not depend on a 1Password-managed key.

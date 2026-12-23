@@ -5,13 +5,7 @@ from pathlib import Path
 import click
 
 from lexe.config import CLIOpts, ConfigOpts, HookCommand, LexeConfig
-from lexe.procs import (
-    docker_client_env,
-    docker_host_url,
-    docker_pussh_args,
-    docker_pussh_env,
-    sub_run,
-)
+from lexe.procs import docker_client_env, docker_host_url, sub_run
 
 
 @dataclass
@@ -67,11 +61,10 @@ class Deploy:
             sub_run(
                 'docker',
                 'pussh',
-                *docker_pussh_args(self.opts),
                 image_ref,
                 self.remote_host,
                 cwd=self.app_dpath,
-                env=(docker_pussh_env(self.opts) or {}) | docker_env,
+                env=docker_env,
             )
 
             if contingent_service_names:

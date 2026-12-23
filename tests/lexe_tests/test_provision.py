@@ -153,6 +153,24 @@ class TestExeDev:
             ),
         ]
 
+    @pytest.mark.parametrize(
+        ('response', 'message'),
+        [
+            ('{"error": "name already exists"}', 'name already exists'),
+            ('{"vm_name": "another-vm"}', 'did not confirm creation'),
+            ('unexpected output', 'did not confirm creation'),
+        ],
+    )
+    def test_create_vm_requires_confirmation(self, response, message):
+        with (
+            patch(
+                'lexe.provision.ssh',
+                return_value=CompletedProcess(('ssh',), 0, stdout=response, stderr=''),
+            ),
+            pytest.raises(click.ClickException, match=message),
+        ):
+            ExeDev().create_vm('demo-vm')
+
     def test_wait_for_ssh_retries_until_success(self, capsys):
         results = [
             CompletedProcess(('ssh',), 255, stdout='', stderr='not ready'),

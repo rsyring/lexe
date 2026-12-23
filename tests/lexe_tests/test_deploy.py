@@ -25,14 +25,6 @@ def make_config_opts(tmp_path, *, services=None) -> ConfigOpts:
     return ConfigOpts(config=config, opts=CLIOpts())
 
 
-def make_test_cli_opts(key_fpath) -> CLIOpts:
-    return CLIOpts(
-        ssh_ident_fpath=key_fpath,
-        ssh_host_key_check=False,
-        ssh_known_hosts_manage=False,
-    )
-
-
 class TestDeploy:
     def test_run(self, tmp_path, capsys):
         for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
@@ -498,11 +490,12 @@ class TestDeploy:
         assert ('docker', 'build', '-t', image_ref, '.') in [call[0] for call in calls]
         assert f'Deploying {image_ref} to hello-vm.exe.xyz.\n' in capsys.readouterr().out
 
-    def test_run_uses_test_key_for_docker_pussh(self, tmp_path):
+    def test_pussh_uses_the_shared_ssh_wrapper(self, tmp_path):
         for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):
             (tmp_path / name).write_text('x')
         key_fpath = tmp_path / 'test-key'
         key_fpath.write_text('x')
+        opts = CLIOpts(ssh_ident_fpath=key_fpath, no_ssh_host_key_check=True)
 
         calls = []
 
@@ -526,32 +519,23 @@ class TestDeploy:
             patch(
                 'lexe.deploy.docker_client_env',
                 return_value=nullcontext({'PATH': '/tmp/test-bin'}),
-            ),
+            ) as docker_env,
         ):
             Deploy(
                 ConfigOpts(
                     config=make_config_opts(tmp_path).config,
-                    opts=make_test_cli_opts(key_fpath),
+                    opts=opts,
                 ),
             ).run()
 
+        docker_env.assert_called_once_with('hello-vm.exe.xyz', opts)
         assert calls[3] == (
-            (
-                'docker',
-                'pussh',
-                '--ssh-key',
-                key_fpath,
-                'hello:v2026-04-19-abcdef1',
-                'hello-vm.exe.xyz',
-            ),
-            {
-                'cwd': tmp_path,
-                'env': {
-                    'PATH': '/tmp/test-bin',
-                    'SSH_STRICT_HOST_KEY_CHECKING': 'no',
-                },
-            },
+            ('docker', 'pussh', 'hello:v2026-04-19-abcdef1', 'hello-vm.exe.xyz'),
+            {'cwd': tmp_path, 'env': {'PATH': '/tmp/test-bin'}},
         )
+        compose_calls = [kwargs for args, kwargs in calls if args[:2] == ('docker', 'compose')]
+        assert compose_calls
+        assert all(kwargs['env']['PATH'] == '/tmp/test-bin' for kwargs in compose_calls)
 
     def test_run_executes_hooks_for_direct_deploy_services_only(self, tmp_path, capsys):
         for name in ('Dockerfile', 'compose.yaml', 'compose.server.yaml'):

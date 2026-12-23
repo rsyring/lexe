@@ -46,8 +46,23 @@ class ExeDev:
         if vm_name in self.list_vms():
             return False
 
-        ssh('exe.dev', 'new', '--name', vm_name, '--json', capture=True, opts=self.opts)
+        self.create_vm(vm_name)
         return True
+
+    def create_vm(self, vm_name: str) -> None:
+        result = ssh('exe.dev', 'new', '--name', vm_name, '--json', capture=True, opts=self.opts)
+        confirmation_error = f'exe.dev did not confirm creation of {vm_name!r}.'
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise click.ClickException(confirmation_error) from exc
+
+        if not isinstance(payload, dict):
+            raise click.ClickException(confirmation_error)
+        if error := payload.get('error'):
+            raise click.ClickException(f'Could not create {vm_name!r}: {error}')
+        if payload.get('vm_name') != vm_name:
+            raise click.ClickException(confirmation_error)
 
     def vm_ssh_dest(self, vm_name: str) -> str:
         return f'{vm_name}.exe.xyz'

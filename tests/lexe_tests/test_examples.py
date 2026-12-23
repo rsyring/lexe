@@ -5,57 +5,52 @@ from click.testing import CliRunner
 import pytest
 
 from lexe.cli import main
-from lexe.config import CLIOpts, ConfigOpts, LexeConfig
+from lexe.config import ConfigOpts, LexeConfig
 from lexe.deploy import Deploy
-from lexe.provision import Destroy, Provision
+from lexe.provision import Destroy, ExeDev, Provision
 
 
 HELLO_APP_DPATH = Path(__file__).resolve().parents[2] / 'examples' / 'hello'
 FLASK_APP_DPATH = Path(__file__).resolve().parents[2] / 'examples' / 'flask'
 
 
-def config_opts(app_dpath: Path, opts: CLIOpts) -> ConfigOpts:
-    return ConfigOpts(config=LexeConfig.find_lexe(app_dpath), opts=opts)
+@pytest.fixture
+def provisioned_app(app_dpath, integration_cli_opts):
+    config = LexeConfig.find_lexe(app_dpath)
+    config_opts = ConfigOpts(config=config, opts=integration_cli_opts)
+    exe_dev = ExeDev(opts=integration_cli_opts)
+    vm_name = config.project.vm_host
+    if vm_name in exe_dev.list_vms():
+        pytest.fail(f'Integration tests require a fresh VM. {vm_name!r} already exists.')
+    # Only register cleanup after an explicit create succeeds. Provision can reuse a VM.
+    exe_dev.create_vm(vm_name)
+    try:
+        Provision(config_opts, exe_dev=exe_dev).run()
+        yield config_opts
+    finally:
+        Destroy(config_opts, exe_dev=exe_dev).run()
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures('provision')
 class TestHello:
-    @pytest.fixture(scope='class')
-    def config_opts_(self, integration_cli_opts):
-        return config_opts(HELLO_APP_DPATH, integration_cli_opts)
-
     @pytest.fixture
-    def provision(self, config_opts_):
-        try:
-            Provision(config_opts_).run()
-            yield
-        finally:
-            Destroy(config_opts_).run()
+    def app_dpath(self):
+        return HELLO_APP_DPATH
 
-    def test_deploy(self, config_opts_):
-        Deploy(config_opts_, allow_dirty=True).run()
+    def test_deploy(self, provisioned_app):
+        Deploy(provisioned_app, allow_dirty=True).run()
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures('provision')
 class TestFlask:
-    @pytest.fixture(scope='class')
-    def config_opts_(self, integration_cli_opts):
-        return config_opts(FLASK_APP_DPATH, integration_cli_opts)
-
     @pytest.fixture
-    def provision(self, config_opts_):
-        try:
-            Provision(config_opts_).run()
-            yield
-        finally:
-            Destroy(config_opts_).run()
+    def app_dpath(self):
+        return FLASK_APP_DPATH
 
-    def test_deploy(self, config_opts_):
-        Deploy(config_opts_, allow_dirty=True).run()
+    def test_deploy(self, provisioned_app):
+        Deploy(provisioned_app, allow_dirty=True).run()
 
-        config = config_opts_.config
+        config = provisioned_app.config
         response = (
             urlopen(f'https://{config.project.vm_host}.exe.xyz:8000/', timeout=10).read().decode()
         )
@@ -75,12 +70,10 @@ class TestFlask:
             [
                 '--config-fpath',
                 str(FLASK_APP_DPATH / 'lexe.yaml'),
-                '--ssh-key',
-                str(config_opts_.opts.ssh_ident_fpath),
                 '--no-ssh-host-key-check',
-                '--no-ssh-known-hosts-manage',
                 'status',
             ],
+            env={'LEXE_SSH_KEY': None, 'LEXE_NO_SSH_HOST_KEY_CHECK': None},
         )
 
         assert result.exit_code == 0

@@ -136,15 +136,14 @@ class LexeConfig(LexeBaseModel):
 
 class CLIOpts(LexeBaseModel):
     ssh_ident_fpath: Path | None = None
-    ssh_host_key_check: bool = True
-    ssh_known_hosts_manage: bool = True
+    no_ssh_host_key_check: bool = False
 
-    @model_validator(mode='after')
-    def validate_host_key_opts(self) -> Self:
-        if not self.ssh_host_key_check and self.ssh_known_hosts_manage:
-            raise ValueError('ssh_known_hosts_manage requires ssh_host_key_check')
-
-        return self
+    @field_validator('ssh_ident_fpath')
+    @classmethod
+    def absolute_ssh_key(cls, value: Path | None) -> Path | None:
+        if value is None:
+            return None
+        return value.expanduser().absolute()
 
 
 @dataclass(frozen=True)

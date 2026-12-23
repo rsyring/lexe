@@ -3,6 +3,19 @@
 [![nox](https://github.com/level12/lexe/actions/workflows/nox.yaml/badge.svg)](https://github.com/level12/lexe/actions/workflows/nox.yaml)
 
 
+## SSH
+
+Lexe uses your OpenSSH configuration and agent for direct SSH, `docker pussh`, and
+Docker over SSH. Before running unattended, make sure your OpenSSH host-key policy
+can accept the VM's key without prompting.
+
+- `-i` / `--ssh-key PATH` adds an identity for exe.dev connections and disables
+  agent authentication. OpenSSH can still use identity files from your SSH config.
+- `--no-ssh-host-key-check` skips strict host-key checking for the VM and discards
+  writes to the user known-hosts file. The `exe.dev` control plane uses your normal
+  host-key policy.
+
+
 ## Deploy modes
 
 Services support three deploy modes via `services.<name>.deploy`:
@@ -54,6 +67,19 @@ From zero to hero (passing tests that is):
 5. Run tests:
 
    `nox`
+
+
+### SSH integration tests
+
+`pytest -m integration` creates and removes the VMs named in `examples/hello` and
+`examples/flask`. If either name is already in use, the corresponding test fails.
+
+Place the dedicated private key at `tests/ssh-keys/id_lexe_exe_dev_tests` and register
+its public key with the exe.dev test account. The key directory is gitignored.
+Put a trusted `exe.dev` host-key entry in
+`~/.ssh/known_hosts_lexe_exe_dev_tests`, using the
+[published exe.dev fingerprints](https://exe.dev/docs/faq/host-key) to verify it.
+The suite uses these files with an isolated OpenSSH config.
 
 
 ### Versions

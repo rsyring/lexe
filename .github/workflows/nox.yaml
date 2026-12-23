@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        session: [audit, precommit]
+        session: [audit, prek]
 
     steps:
       - uses: level12/coppy/gh-actions/nox-run@main
@@ -33,17 +33,9 @@ jobs:
   nox-pytest:
     runs-on: ubuntu-latest
 
-    # Specifying the permissions block sets anything not-specified to `none` so we have have to
-    # re-specify the default read permission to be able to set the write permission.
-    permissions:
-      contents: read    # For actions/checkout
-      id-token: write   # For codecov OIDC
 
     steps:
       - uses: level12/coppy/gh-actions/nox-run@main
         with:
           nox-session: pytest
 
-      - uses: codecov/codecov-action@v5
-        with:
-          use_oidc: true
